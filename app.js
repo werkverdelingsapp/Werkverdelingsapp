@@ -60,14 +60,17 @@ async function initFirebaseAuth() {
             // Render save states from Firestore
             renderSavedStatesFirestore();
 
-            // Load user management data (for admins)
-            loadTeamsDropdown();
-            loadSchooljaren();
-            loadTeamsList();
-            loadUsersList();
 
-            // Setup team switcher for admins
-            setupTeamSwitcher();
+            // Load user management data (only for admins)
+            if (isUserAdmin()) {
+                loadTeamsDropdown();
+                loadSchooljaren();
+                loadTeamsList();
+                loadUsersList();
+
+                // Setup team switcher for admins
+                setupTeamSwitcher();
+            }
 
             // Update read-only toggle UI
             updateReadOnlyToggleUI();
