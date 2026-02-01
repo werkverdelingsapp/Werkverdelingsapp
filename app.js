@@ -69,6 +69,12 @@ async function initFirebaseAuth() {
             // Setup team switcher for admins
             setupTeamSwitcher();
 
+            // Update read-only toggle UI
+            updateReadOnlyToggleUI();
+
+            // Apply read-only restrictions if user is teamlid
+            applyReadOnlyRestrictions();
+
             // Reset view states for new user session
             klassenState.geselecteerdeDocent = null;
             klassenState.geselecteerdLeerjaar = null;
@@ -384,6 +390,7 @@ async function loadTeamDataFromFirestore() {
             state.toewijzingen = data.toewijzingen || [];
             state.taken = data.taken || [];
             state.docentTaken = data.docentTaken || [];
+            state.readOnlyMode = data.readOnlyMode || false;
 
             // Get schooljaarId (new) or schooljaar (legacy)
             state.schooljaarId = data.schooljaarId || data.schooljaar || '';
@@ -458,6 +465,7 @@ async function saveTeamDataToFirestore() {
             wekenPerPeriode: state.wekenPerPeriode,
             taken: state.taken,
             docentTaken: state.docentTaken,
+            readOnlyMode: state.readOnlyMode || false,
             lastModified: new Date().toISOString(),
             lastModifiedBy: currentAuthUser.uid
         };
@@ -2053,8 +2061,102 @@ async function switchActiveTeam(teamId) {
 
     // Update UI indicators
     updateUserIndicator();
+    updateReadOnlyToggleUI();
+    applyReadOnlyRestrictions();
 
     console.log('Team switch complete, now viewing:', state.teamId);
+}
+
+// Toggle read-only mode for teamleden
+async function toggleTeamReadOnlyMode() {
+    if (!isUserAdmin()) {
+        alert('Je hebt geen toegang tot deze functie.');
+        return;
+    }
+
+    if (!state.teamId || state.teamId === 'default-team' || state.teamId === 'all-teams') {
+        alert('Selecteer eerst een team om read-only modus in te stellen.');
+        return;
+    }
+
+    try {
+        // Toggle the state
+        state.readOnlyMode = !state.readOnlyMode;
+
+        // Save to Firestore
+        const { doc, updateDoc } = window.firebaseFunctions;
+        const db = window.firebaseDb;
+
+        await updateDoc(doc(db, 'teams', state.teamId), {
+            readOnlyMode: state.readOnlyMode
+        });
+
+        // Update UI
+        updateReadOnlyToggleUI();
+        applyReadOnlyRestrictions();
+
+        console.log('Read-only mode', state.readOnlyMode ? 'enabled' : 'disabled', 'for team:', state.teamId);
+
+        // Show confirmation
+        const statusText = state.readOnlyMode ? 'ingeschakeld' : 'uitgeschakeld';
+        alert(`Read-only modus ${statusText} voor teamleden van dit team.`);
+
+    } catch (error) {
+        console.error('Error toggling read-only mode:', error);
+        alert('Er ging iets mis bij het wijzigen van de read-only modus.');
+        // Revert state on error
+        state.readOnlyMode = !state.readOnlyMode;
+    }
+}
+
+// Helper: Check if current user is in read-only mode
+function isUserInReadOnlyMode() {
+    return state.currentUser?.rol === 'teamlid' && (state.readOnlyMode === true);
+}
+
+// Helper: Update read-only toggle button UI
+function updateReadOnlyToggleUI() {
+    const toggleContainer = document.getElementById('readonly-toggle-container');
+    const toggleBtn = document.getElementById('readonly-toggle-btn');
+    const statusSpan = document.getElementById('readonly-status');
+
+    if (!toggleContainer || !toggleBtn || !statusSpan) return;
+
+    // Show toggle only for admins with a valid team selected
+    if (isUserAdmin() && state.teamId && state.teamId !== 'default-team' && state.teamId !== 'all-teams') {
+        toggleContainer.style.display = '';
+
+        // Update button state
+        if (state.readOnlyMode) {
+            toggleBtn.classList.add('active');
+            statusSpan.textContent = 'AAN';
+        } else {
+            toggleBtn.classList.remove('active');
+            statusSpan.textContent = 'UIT';
+        }
+    } else {
+        toggleContainer.style.display = 'none';
+    }
+}
+
+// Helper: Apply read-only restrictions for teamleden
+function applyReadOnlyRestrictions() {
+    const isReadOnly = isUserInReadOnlyMode();
+
+    // Show/hide read-only labels
+    const klassenLabel = document.getElementById('klassen-readonly-label');
+    const takenLabel = document.getElementById('taken-readonly-label');
+
+    if (klassenLabel) {
+        klassenLabel.style.display = isReadOnly ? '' : 'none';
+    }
+    if (takenLabel) {
+        takenLabel.style.display = isReadOnly ? '' : 'none';
+    }
+
+    // Note: We do NOT disable the selection dropdowns
+    // Teamleden need to select to VIEW data
+    // Instead, we block the actual assignment changes in the click handlers
 }
 
 // Load all save states for admins (across all teams)
@@ -4974,6 +5076,12 @@ function toggleLeseenheid(blokjeId, periodeKey) {
         return;
     }
 
+    // Block changes if user is in read-only mode
+    if (isUserInReadOnlyMode()) {
+        alert('Je hebt alleen leesrechten - contact admin om wijzigingen te maken.');
+        return;
+    }
+
     // Check if user can edit (teamlid can only edit own data)
     if (!canUserEdit(klassenState.geselecteerdeDocent)) {
         alert('Je kunt alleen je eigen toewijzingen wijzigen');
@@ -5008,6 +5116,13 @@ function toggleLeseenheid(blokjeId, periodeKey) {
 function toggleAllVakLeseenheden(vakId, periodeKey, selectAll, klas) {
     if (!klassenState.geselecteerdeDocent) {
         alert('Selecteer eerst een docent');
+        return;
+    }
+
+    // Block changes if user is in read-only mode
+    if (isUserInReadOnlyMode()) {
+        alert('Je hebt alleen leesrechten - contact admin om wijzigingen te maken.');
+        renderKlassenCurriculum(); // Reset checkbox state
         return;
     }
 
@@ -5272,6 +5387,12 @@ function renderTakenSelectie() {
 }
 
 function toggleTaakSelectie(taakId) {
+    // Block changes if user is in read-only mode
+    if (isUserInReadOnlyMode()) {
+        alert('Je hebt alleen leesrechten - contact admin om wijzigingen te maken.');
+        return;
+    }
+
     if (!takenViewState.geselecteerdeDocent) {
         alert('Selecteer eerst een docent');
         return;
@@ -5884,6 +6005,12 @@ function getConflictDocent(blokjeId) {
 let draggedBlokjeId = null;
 
 function handleDragStart(event) {
+    // Block drag if user is in read-only mode
+    if (isUserInReadOnlyMode()) {
+        event.preventDefault();
+        return;
+    }
+
     draggedBlokjeId = event.target.dataset.blokjeId;
     event.target.classList.add('dragging');
     event.dataTransfer.effectAllowed = 'move';
@@ -5903,6 +6030,13 @@ function handleDragOver(event) {
 function handleDrop(event, target, periode = null) {
     event.preventDefault();
     event.currentTarget.classList.remove('drag-over');
+
+    // Block changes if user is in read-only mode
+    if (isUserInReadOnlyMode()) {
+        alert('Je hebt alleen leesrechten - contact admin om wijzigingen te maken.');
+        draggedBlokjeId = null;
+        return;
+    }
 
     if (!draggedBlokjeId) return;
 
@@ -7647,6 +7781,7 @@ window.togglePasswordVisibility = togglePasswordVisibility;
 
 // Admin functions
 window.switchActiveTeam = switchActiveTeam;
+window.toggleTeamReadOnlyMode = toggleTeamReadOnlyMode;
 window.createNewTeam = createNewTeam;
 window.deleteTeam = deleteTeam;
 window.editTeamSettings = editTeamSettings;

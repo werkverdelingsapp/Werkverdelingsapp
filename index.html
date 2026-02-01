@@ -130,6 +130,13 @@
                             <option value="">-- Selecteer team --</option>
                         </select>
                     </div>
+                    <div class="readonly-toggle-container" id="readonly-toggle-container" style="display: none;">
+                        <button class="readonly-toggle-btn" id="readonly-toggle-btn" onclick="toggleTeamReadOnlyMode()">
+                            <span class="readonly-icon">🔒</span>
+                            <span class="readonly-label">Teamleden read-only</span>
+                            <span class="readonly-status" id="readonly-status">UIT</span>
+                        </button>
+                    </div>
                 </div>
 
                 <div class="admin-layout-clean">
@@ -660,7 +667,8 @@
                 <div class="klassen-layout">
                     <!-- Selection Panel -->
                     <div class="card klassen-selectors">
-                        <h3>🔍 Selectie</h3>
+                        <h3>🔍 Selectie<span class="readonly-label-indicator" id="klassen-readonly-label"
+                                style="display: none;">alleen lezen</span></h3>
                         <div class="form-group">
                             <label for="klassen-docent">Teamlid</label>
                             <select id="klassen-docent" required>
@@ -720,7 +728,8 @@
                 <div class="taken-layout">
                     <!-- Selection Panel -->
                     <div class="card taken-selectors">
-                        <h3>🔍 Selectie</h3>
+                        <h3>🔍 Selectie<span class="readonly-label-indicator" id="taken-readonly-label"
+                                style="display: none;">alleen lezen</span></h3>
                         <div class="form-group">
                             <label for="taken-docent">Teamlid</label>
                             <select id="taken-docent" required>
