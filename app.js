@@ -6656,7 +6656,7 @@ function updateFilterLeerjaren() {
     const select = document.getElementById('filter-leerjaar');
     if (!select) return;
 
-    const leerjaarNamen = [...new Set(state.leerjaren.map(l => l.naam))];
+    const leerjaarNamen = [...new Set(state.leerjaren.map(l => l.naam))].sort((a, b) => a.localeCompare(b, 'nl'));
     const currentValue = select.value;
 
     select.innerHTML = '<option value="alle">Alle leerjaren</option>' +
