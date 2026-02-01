@@ -2795,7 +2795,10 @@ function renderLeerjarenLijst() {
         container.innerHTML = '';
         return;
     }
-    container.innerHTML = state.leerjaren.map(lj => `
+    // Sort leerjaren alphabetically by naam
+    const sortedLeerjaren = [...state.leerjaren].sort((a, b) => a.naam.localeCompare(b.naam, 'nl'));
+
+    container.innerHTML = sortedLeerjaren.map(lj => `
         <div class="leerjaar-item">
             <div class="leerjaar-info">
                 <span class="leerjaar-badge">${escapeHtml(lj.naam)}</span>
@@ -3729,13 +3732,8 @@ function renderVakkenLijst() {
         grouped[lj].push(vak);
     });
 
-    // Sort: first by last character (year number), then by first character (opleiding)
-    const leerjaarNamen = Object.keys(grouped).sort((a, b) => {
-        const lastA = a.slice(-1);
-        const lastB = b.slice(-1);
-        if (lastA !== lastB) return lastA.localeCompare(lastB);
-        return a[0].localeCompare(b[0]);
-    });
+    // Sort leerjaren alphabetically by naam
+    const leerjaarNamen = Object.keys(grouped).sort((a, b) => a.localeCompare(b, 'nl'));
 
     container.innerHTML = leerjaarNamen.map(naam => {
         const leerjaar = state.leerjaren.find(l => l.naam === naam);
@@ -4640,8 +4638,10 @@ function updateKlassenDocentSelector() {
 
 function updateKlassenLeerjaarSelector() {
     const selector = document.getElementById('klassen-leerjaar');
+    // Sort leerjaren alphabetically by naam
+    const sortedLeerjaren = [...state.leerjaren].sort((a, b) => a.naam.localeCompare(b.naam, 'nl'));
     selector.innerHTML = '<option value="">-- Selecteer leerjaar --</option>' +
-        state.leerjaren.map(lj => `<option value="${escapeHtml(lj.naam)}" ${klassenState.geselecteerdLeerjaar === lj.naam ? 'selected' : ''}>${escapeHtml(lj.naam)}</option>`).join('');
+        sortedLeerjaren.map(lj => `<option value="${escapeHtml(lj.naam)}" ${klassenState.geselecteerdLeerjaar === lj.naam ? 'selected' : ''}>${escapeHtml(lj.naam)}</option>`).join('');
 }
 
 function updateKlassenKlasSelector() {
@@ -6776,9 +6776,9 @@ function renderDashboardLessen() {
 
     const isGodseye = selectedLeerjaar === 'alle';
 
-    // Filter leerjaren
+    // Filter leerjaren and sort alphabetically
     const leerjarenToShow = selectedLeerjaar === 'alle'
-        ? state.leerjaren
+        ? [...state.leerjaren].sort((a, b) => a.naam.localeCompare(b.naam, 'nl'))
         : state.leerjaren.filter(l => l.naam === selectedLeerjaar);
 
     container.innerHTML = leerjarenToShow.map(leerjaar => {
