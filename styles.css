@@ -1274,6 +1274,24 @@ body {
     justify-content: space-between;
     align-items: center;
     margin-bottom: var(--space-md);
+    gap: var(--space-sm);
+}
+
+.btn-export-excel {
+    padding: var(--space-xs) var(--space-sm);
+    background: #217346;
+    color: white;
+    border: none;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    font-size: 0.85rem;
+    font-weight: 500;
+    transition: background 0.2s ease;
+    white-space: nowrap;
+}
+
+.btn-export-excel:hover {
+    background: #1a5c38;
 }
 
 .les-overzicht-header h3 {

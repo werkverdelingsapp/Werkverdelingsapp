@@ -3988,6 +3988,150 @@ function renderVakItem(vak) {
     return renderVakTableRow(vak, vak.type === 'ontwikkelweken' ? 'ow' : 'basis');
 }
 
+// Export lessen to Excel (klokuren)
+function exportLessenToExcel() {
+    if (state.leerjaren.length === 0 || state.vakken.length === 0) {
+        alert('Er zijn geen lessen om te exporteren.');
+        return;
+    }
+
+    const wb = XLSX.utils.book_new();
+
+    // Sort leerjaren alphabetically
+    const sortedLeerjaren = [...state.leerjaren].sort((a, b) => a.naam.localeCompare(b.naam, 'nl'));
+
+    // Sort helper: get max units per week for a vak
+    const getMaxUnitsPerWeek = (vak) => {
+        let max = 0;
+        if (vak.type !== 'ontwikkelweken' && vak.periodes) {
+            for (let p = 1; p <= 4; p++) max = Math.max(max, vak.periodes[p] || 0);
+        } else if (vak.type === 'ontwikkelweken' && vak.ontwikkelweken) {
+            for (let ow = 1; ow <= 8; ow++) max = Math.max(max, vak.ontwikkelweken[ow] || 0);
+        }
+        return max;
+    };
+
+    const sortVakken = (a, b) => {
+        const unitsA = getMaxUnitsPerWeek(a);
+        const unitsB = getMaxUnitsPerWeek(b);
+        if (unitsB !== unitsA) return unitsB - unitsA;
+        return (a.naam || '').localeCompare(b.naam || '', 'nl');
+    };
+
+    sortedLeerjaren.forEach(leerjaar => {
+        const leerjaarVakken = state.vakken.filter(v => v.leerjaar === leerjaar.naam);
+        const basisVakken = leerjaarVakken.filter(v => v.type !== 'ontwikkelweken').sort(sortVakken);
+        const owVakken = leerjaarVakken.filter(v => v.type === 'ontwikkelweken').sort(sortVakken);
+
+        const rows = [];
+
+        // === BASISWEKEN SECTION ===
+        if (basisVakken.length > 0) {
+            // Header row
+            const headerRow = ['Lessen basisweken'];
+            for (let p = 1; p <= 4; p++) {
+                const weken = state.basisweken[p] || 8;
+                headerRow.push(`P${p} /wk (${weken}w)`);
+                headerRow.push(`P${p} totaal`);
+            }
+            headerRow.push('Totaal');
+            rows.push(headerRow);
+
+            // Data rows
+            let totals = { periodes: {}, total: 0 };
+            for (let p = 1; p <= 4; p++) totals.periodes[p] = { perWeek: 0, totaal: 0 };
+
+            basisVakken.forEach(vak => {
+                const row = [vak.naam];
+                let vakTotal = 0;
+                for (let p = 1; p <= 4; p++) {
+                    const eenheden = (vak.periodes && vak.periodes[p]) || 0;
+                    const weken = state.basisweken[p] || 8;
+                    const klokurenPerWeek = eenheden * 0.5;
+                    const klokurenTotaal = klokurenPerWeek * weken;
+                    row.push(klokurenPerWeek);
+                    row.push(klokurenTotaal);
+                    totals.periodes[p].perWeek += klokurenPerWeek;
+                    totals.periodes[p].totaal += klokurenTotaal;
+                    vakTotal += klokurenTotaal;
+                }
+                row.push(vakTotal);
+                totals.total += vakTotal;
+                rows.push(row);
+            });
+
+            // Totals row
+            const totalRow = ['Totaal'];
+            for (let p = 1; p <= 4; p++) {
+                totalRow.push(totals.periodes[p].perWeek);
+                totalRow.push(totals.periodes[p].totaal);
+            }
+            totalRow.push(totals.total);
+            rows.push(totalRow);
+        }
+
+        // === ONTWIKKELWEKEN SECTION ===
+        if (owVakken.length > 0) {
+            // Empty row separator
+            if (basisVakken.length > 0) rows.push([]);
+
+            // Header row
+            const owHeaderRow = ['Lessen ontwikkelweken'];
+            for (let ow = 1; ow <= 8; ow++) {
+                owHeaderRow.push(`OW${ow}`);
+            }
+            owHeaderRow.push('Totaal');
+            rows.push(owHeaderRow);
+
+            // Data rows
+            let owTotals = { weken: {}, total: 0 };
+            for (let ow = 1; ow <= 8; ow++) owTotals.weken[ow] = 0;
+
+            owVakken.forEach(vak => {
+                const row = [vak.naam];
+                let vakTotal = 0;
+                for (let ow = 1; ow <= 8; ow++) {
+                    const eenheden = (vak.ontwikkelweken && vak.ontwikkelweken[ow]) || 0;
+                    const klokuren = eenheden * 0.5;
+                    row.push(klokuren);
+                    owTotals.weken[ow] += klokuren;
+                    vakTotal += klokuren;
+                }
+                row.push(vakTotal);
+                owTotals.total += vakTotal;
+                rows.push(row);
+            });
+
+            // Totals row
+            const owTotalRow = ['Totaal'];
+            for (let ow = 1; ow <= 8; ow++) {
+                owTotalRow.push(owTotals.weken[ow]);
+            }
+            owTotalRow.push(owTotals.total);
+            rows.push(owTotalRow);
+        }
+
+        // Create sheet from rows
+        const ws = XLSX.utils.aoa_to_sheet(rows);
+
+        // Set column widths
+        const colWidths = [{ wch: 30 }]; // First column (vak naam) wider
+        for (let i = 1; i < (rows[0]?.length || 10); i++) {
+            colWidths.push({ wch: 12 });
+        }
+        ws['!cols'] = colWidths;
+
+        // Truncate sheet name to 31 chars (Excel limit)
+        const sheetName = leerjaar.naam.substring(0, 31);
+        XLSX.utils.book_append_sheet(wb, ws, sheetName);
+    });
+
+    // Generate filename with date
+    const today = new Date().toISOString().slice(0, 10);
+    XLSX.writeFile(wb, `Lessen_${today}.xlsx`);
+}
+window.exportLessenToExcel = exportLessenToExcel;
+
 function deleteVak(vakId) {
     if (!confirm('Weet je zeker dat je dit vak wilt verwijderen?')) return;
     state.vakken = state.vakken.filter(v => v.id !== vakId);
