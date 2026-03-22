@@ -1,4 +1,4 @@
-﻿/* ============================================
+/* ============================================
    WERKVERDELINGSAPP - JavaScript Application
    ============================================ */
 
@@ -2852,11 +2852,61 @@ function renderEditLeerjaarKlassen() {
             <div class="klas-edit-item">
                 <span class="klas-naam">${escapeHtml(klas)}</span>
                 ${hasToewijzingen ? '<span class="klas-status">🔒 In gebruik</span>' : ''}
+                <button class="klas-rename" onclick="renameKlasInLeerjaar('${escapeHtml(klas)}')" title="Hernoemen">✏️</button>
                 <button class="klas-delete" onclick="removeKlasFromLeerjaar('${escapeHtml(klas)}')" ${deleteDisabled} title="${deleteTitle}">🗑️</button>
             </div>
         `;
     }).join('');
 }
+
+function renameKlasInLeerjaar(oudeNaam) {
+    const nieuweNaam = prompt(`Nieuwe naam voor klas '${oudeNaam}':`, oudeNaam);
+    if (!nieuweNaam || nieuweNaam.trim() === '' || nieuweNaam.trim() === oudeNaam) return;
+
+    const trimmed = nieuweNaam.trim();
+
+    // Check for duplicates
+    if (editLeerjaarState.klassen.includes(trimmed)) {
+        alert(`Klas '${trimmed}' bestaat al in dit leerjaar.`);
+        return;
+    }
+
+    // Update in editLeerjaarState
+    const idx = editLeerjaarState.klassen.indexOf(oudeNaam);
+    if (idx !== -1) {
+        editLeerjaarState.klassen[idx] = trimmed;
+    }
+
+    // Update toewijzingen blokjeIds
+    state.toewijzingen.forEach(t => {
+        if (t.blokjeId.includes(`-${oudeNaam}-`)) {
+            t.blokjeId = t.blokjeId.replace(`-${oudeNaam}-`, `-${trimmed}-`);
+        }
+    });
+
+    // Update vakken klassen arrays
+    state.vakken.forEach(vak => {
+        if (vak.leerjaar === editLeerjaarState.naam && vak.klassen) {
+            const klasIdx = vak.klassen.indexOf(oudeNaam);
+            if (klasIdx !== -1) {
+                vak.klassen[klasIdx] = trimmed;
+            }
+        }
+    });
+
+    // Update the actual leerjaar immediately
+    const leerjaar = state.leerjaren.find(l => l.naam === editLeerjaarState.naam);
+    if (leerjaar) {
+        const ljIdx = leerjaar.klassen.indexOf(oudeNaam);
+        if (ljIdx !== -1) {
+            leerjaar.klassen[ljIdx] = trimmed;
+        }
+    }
+
+    saveToLocalStorage();
+    renderEditLeerjaarKlassen();
+}
+window.renameKlasInLeerjaar = renameKlasInLeerjaar;
 
 function addKlasToLeerjaar() {
     const input = document.getElementById('edit-leerjaar-nieuwe-klas');
@@ -6335,7 +6385,7 @@ function renderDashboardPvi() {
     groupHeaderHtml += '<th></th>'; // Teamlid
     groupHeaderHtml += '<th colspan="6" class="pvi-group-blue">Aanstelling</th>';
     groupHeaderHtml += '<th colspan="2" class="pvi-group-orange">Inzet</th>';
-    groupHeaderHtml += '<th colspan="3" class="pvi-group-calc">Berekening</th>';
+    groupHeaderHtml += '<th colspan="4" class="pvi-group-calc">Berekening</th>';
     groupHeaderHtml += '<th colspan="5" class="pvi-group-yellow">Lessen (eenheden)</th>';
     groupHeaderHtml += '<th class="pvi-group-taken">Taken (klokuren)</th>';
     groupHeaderHtml += '</tr>';
@@ -6360,6 +6410,7 @@ function renderDashboardPvi() {
     headerHtml += '<th class="pvi-section-calc">Δ Onderwijs</th>';
     headerHtml += '<th class="pvi-section-calc">Δ Taken</th>';
     headerHtml += '<th class="pvi-section-calc">Verschil</th>';
+    headerHtml += '<th class="pvi-section-calc">in FTE</th>';
 
     // Sectie 4: Lessen samenvatting per periode (geel)
     headerHtml += '<th class="pvi-section-yellow">P1</th>';
@@ -6499,6 +6550,12 @@ function renderDashboardPvi() {
         row += '<td class="pvi-calc">' + formatVerschil(onderwijsVerschil) + '</td>';
         row += '<td class="pvi-calc">' + formatVerschil(takenVerschil) + '</td>';
         row += '<td class="pvi-calc pvi-verschil-totaal">' + formatVerschil(totaalVerschil) + '</td>';
+
+        // Verschil in FTE
+        const verschilInFTE = totaalVerschil / BESCHIKBAAR_PER_FTE;
+        const fteCls = verschilInFTE >= 0 ? 'pvi-positief' : 'pvi-negatief';
+        const fteSign = verschilInFTE >= 0 ? '+' : '';
+        row += '<td class="pvi-calc"><span class="' + fteCls + '">' + fteSign + verschilInFTE.toFixed(2) + '</span></td>';
 
         // Sectie 4: Lessen samenvatting per periode
         row += '<td class="pvi-yellow pvi-summary">' + p1Summary + '</td>';

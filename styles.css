@@ -837,6 +837,7 @@ body {
     color: var(--warning);
 }
 
+.klas-rename,
 .klas-delete {
     width: 24px;
     height: 24px;
