@@ -6,7 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Werkverdelingsapp - MBO Onderwijs</title>
     <!-- Version: Update ?v= parameter when deploying changes to force cache refresh -->
-    <link rel="stylesheet" href="styles.css?v=1.0">
+    <link rel="stylesheet" href="styles.css?v=2.2">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link
@@ -35,10 +35,14 @@
         const app = initializeApp(firebaseConfig);
         const auth = getAuth(app);
         const db = getFirestore(app);
+        // Secondary app for creating login accounts without signing out the current admin
+        const secondaryApp = initializeApp(firebaseConfig, 'userCreator');
+        const secondaryAuth = getAuth(secondaryApp);
 
         // Expose Firebase to global scope for use in app.js
         window.firebaseApp = app;
         window.firebaseAuth = auth;
+        window.firebaseSecondaryAuth = secondaryAuth;
         window.firebaseDb = db;
 
         // Expose Firebase functions globally
@@ -86,15 +90,15 @@
                     <span class="tab-icon">⚙️</span>
                     Admin
                 </button>
-                <button class="nav-tab" data-view="curriculum" data-role="admin" style="display:none">
+                <button class="nav-tab" data-view="curriculum">
                     <span class="tab-icon">📚</span>
                     Lessenbeheer
                 </button>
-                <button class="nav-tab" data-view="takenbeheer" data-role="admin" style="display:none">
+                <button class="nav-tab" data-view="takenbeheer">
                     <span class="tab-icon">📝</span>
                     Takenbeheer
                 </button>
-                <button class="nav-tab active" data-view="docenten" style="display:none">
+                <button class="nav-tab" data-view="docenten">
                     <span class="tab-icon">👥</span>
                     Teamleden
                 </button>
@@ -110,7 +114,7 @@
                     <span class="tab-icon">👤</span>
                     Dummy PvI's
                 </button>
-                <button class="nav-tab" data-view="dashboard">
+                <button class="nav-tab active" data-view="dashboard">
                     <span class="tab-icon">📊</span>
                     Dashboard
                 </button>
@@ -130,20 +134,14 @@
                             <option value="">-- Selecteer team --</option>
                         </select>
                     </div>
-                    <div class="readonly-toggle-container" id="readonly-toggle-container" style="display: none;">
-                        <button class="readonly-toggle-btn" id="readonly-toggle-btn" onclick="toggleTeamReadOnlyMode()">
-                            <span class="readonly-icon">🔒</span>
-                            <span class="readonly-label">Teamleden read-only</span>
-                            <span class="readonly-status" id="readonly-status">UIT</span>
-                        </button>
-                    </div>
                 </div>
 
                 <div class="admin-layout-clean">
-                    <!-- LEFT COLUMN: Users -->
+                    <!-- LEFT COLUMN: Login Users -->
                     <div class="admin-main-section">
                         <div class="admin-section-header">
-                            <h3>👥 Gebruikers</h3>
+                            <h3>🔑 Inloggebruikers</h3>
+                            <small class="form-hint" style="margin-top: 2px;">Alleen admins, teamleiders en planners kunnen inloggen. Teamleden (docenten &amp; FTE) beheer je onder het tabblad Teamleden.</small>
                         </div>
 
                         <div class="admin-form-compact">
@@ -158,18 +156,10 @@
                                     <option value="">Team</option>
                                 </select>
                                 <select id="new-user-role">
-                                    <option value="teamlid">Teamlid</option>
                                     <option value="teamleider">Teamleider</option>
                                     <option value="onderwijsplanner">Planner</option>
                                     <option value="admin">Admin</option>
                                 </select>
-                            </div>
-                            <div class="form-row">
-                                <input type="number" id="new-user-fte" placeholder="Bruto FTE" step="0.01" min="0"
-                                    max="1.5">
-                                <input type="number" id="new-user-inhouding" placeholder="Inhouding" step="0.01" min="0"
-                                    max="1.5">
-                                <input type="text" id="new-user-docenttype" placeholder="Docenttype">
                                 <button class="btn btn-primary btn-sm" onclick="createNewUser()">
                                     <span>➕</span> Toevoegen
                                 </button>
@@ -469,8 +459,8 @@
                                             data-value="niet-splitsbaar">niet splitsbaar</span>
                                         <input type="hidden" id="vak-splitsbaar-value" value="true">
                                     </div>
-                                    <small class="form-hint" id="splitsbaar-hint">Docenten kunnen eenheden
-                                        selecteren</small>
+                                    <small class="form-hint" id="splitsbaar-hint">Kan over meerdere teamleden worden
+                                        verdeeld</small>
                                 </div>
 
                                 <button type="submit" class="btn btn-primary">
@@ -653,11 +643,42 @@
             </section>
 
             <!-- Docenten View -->
-            <section class="view active" id="view-docenten">
+            <section class="view" id="view-docenten">
 
-                <div class="docenten-layout">
+                <div class="docenten-manage-layout">
+                    <div class="card form-card">
+                        <h3>➕ Teamlid toevoegen</h3>
+                        <form id="form-docent">
+                            <div class="form-group">
+                                <label for="docent-naam">Naam (afkorting) *</label>
+                                <input type="text" id="docent-naam" placeholder="bijv. fwals" required autocomplete="off">
+                            </div>
+                            <div class="form-group">
+                                <label for="docent-type">Docenttype (optioneel)</label>
+                                <input type="text" id="docent-type" placeholder="bijv. AVO, Vakdocent">
+                            </div>
+                            <div class="form-row-2">
+                                <div class="form-group">
+                                    <label for="docent-aanstelling">Bruto FTE *</label>
+                                    <input type="number" id="docent-aanstelling" min="0" max="1.5" step="0.01"
+                                        value="1.0" required>
+                                </div>
+                                <div class="form-group">
+                                    <label for="docent-inhouding">Inhouding (FTE)</label>
+                                    <input type="number" id="docent-inhouding" min="0" max="1.5" step="0.01" value="0">
+                                </div>
+                            </div>
+                            <button type="submit" class="btn btn-primary" style="width: 100%;">
+                                <span>➕</span> Teamlid toevoegen
+                            </button>
+                        </form>
+                    </div>
+
                     <div class="card">
-
+                        <div class="section-header-with-subtitle">
+                            <h3>👥 Teamledenoverzicht</h3>
+                            <span id="docenten-count-badge" class="teamleden-count-badge"></span>
+                        </div>
                         <div id="docenten-lijst" class="docenten-lijst">
                             <p class="empty-state">Nog geen teamleden toegevoegd.</p>
                         </div>
@@ -665,20 +686,13 @@
                 </div>
             </section>
 
-            <!-- Klassen View -->
+            <!-- Klassen View (Verdelen per klas) -->
             <section class="view" id="view-klassen">
 
                 <div class="klassen-layout">
                     <!-- Selection Panel -->
                     <div class="card klassen-selectors">
-                        <h3>🔍 Selectie<span class="readonly-label-indicator" id="klassen-readonly-label"
-                                style="display: none;">alleen lezen</span></h3>
-                        <div class="form-group">
-                            <label for="klassen-docent">Teamlid</label>
-                            <select id="klassen-docent" required>
-                                <option value="">-- Selecteer jezelf --</option>
-                            </select>
-                        </div>
+                        <h3>🏫 Klas selecteren</h3>
                         <div class="form-group">
                             <label for="klassen-leerjaar">Leerjaar</label>
                             <select id="klassen-leerjaar" required>
@@ -697,59 +711,74 @@
                                 <option value="alle">Alle vakken</option>
                             </select>
                         </div>
+                        <div class="form-group">
+                            <label class="only-open-toggle-label">
+                                <input type="checkbox" id="klassen-only-open">
+                                <span>Alleen openstaande lessen</span>
+                            </label>
+                        </div>
 
                         <div class="klassen-legenda">
-                            <h4>Legenda</h4>
+                            <h4>Legenda &amp; Sneltoetsen</h4>
                             <div class="legenda-item">
-                                <span class="legenda-box available"></span> Beschikbare leseenheid*
+                                <span class="legenda-box open-unit"></span> Openstaande eenheid (30 min)
                             </div>
                             <div class="legenda-item">
-                                <span class="legenda-box mine"></span> Door jou geselecteerd
-                            </div>
-                            <div class="legenda-item">
-                                <span class="legenda-box taken"></span> Door anderen geselecteerd
+                                <span class="legenda-box mine"></span> Gekoppeld teamlid
                             </div>
                             <div class="legenda-footnote">
-                                <em>*Een eenheid = 30 minuten</em><br>
-                                <em>✂️ = splitsbaar, 🔒 = niet splitsbaar</em>
+                                <em>✂️ = splitsbaar, 🔒 = niet splitsbaar</em><br>
+                                <em>Klik les = kies docent of splitsing</em><br>
+                                <em>Kwast-modus = klikken of vegen (Esc = uit)</em><br>
+                                <em>Alt+klik op blokje = Urenbonnetje • Ctrl+Z = undo</em>
                             </div>
                         </div>
                     </div>
 
                     <!-- Curriculum per class -->
                     <div class="card klassen-curriculum">
-                        <h3><span id="klassen-leerjaar-titel"></span> <span id="klassen-klas-titel"></span></h3>
+                        <div class="klassen-curriculum-header">
+                            <h3><span id="klassen-leerjaar-titel"></span> <span id="klassen-klas-titel"></span></h3>
+                        </div>
+                        <div class="brush-bar-slot" data-bar-id="klassen-brush-bar"></div>
                         <div id="klassen-curriculum-grid" class="klassen-grid">
-                            <p class="empty-state">Selecteer een docent, leerjaar en klas om het curriculum te zien</p>
+                            <p class="empty-state">Selecteer een leerjaar en klas om lessen te verdelen</p>
                         </div>
                     </div>
                 </div>
             </section>
 
-            <!-- Taken View (Docent Task Selection) -->
+            <!-- Taken View (Taak-gericht toewijzen) -->
             <section class="view" id="view-taken">
 
                 <div class="taken-layout">
-                    <!-- Selection Panel -->
+                    <!-- Filter Panel -->
                     <div class="card taken-selectors">
-                        <h3>🔍 Selectie<span class="readonly-label-indicator" id="taken-readonly-label"
-                                style="display: none;">alleen lezen</span></h3>
-                        <div class="form-group">
-                            <label for="taken-docent">Teamlid</label>
-                            <select id="taken-docent" required>
-                                <option value="">-- Selecteer jezelf --</option>
-                            </select>
-                        </div>
+                        <h3>☑️ Taken verdelen</h3>
                         <div class="form-group">
                             <label for="taken-search">🔎 Zoek taak</label>
                             <input type="text" id="taken-search" placeholder="Zoek op naam..." autocomplete="off">
                         </div>
+                        <div class="form-group">
+                            <label for="taken-status-filter">Status</label>
+                            <select id="taken-status-filter">
+                                <option value="alle">Alle taken</option>
+                                <option value="open">Alleen nog te verdelen / aandacht</option>
+                                <option value="verdeeld">Alleen verdeeld</option>
+                            </select>
+                        </div>
+                        <div class="klassen-legenda">
+                            <h4>Tip</h4>
+                            <div class="legenda-footnote">
+                                <em>Klik op een taak om snel teamleden te koppelen (met live taakuren-saldo).</em>
+                            </div>
+                        </div>
                     </div>
 
-                    <!-- Available Tasks -->
+                    <!-- Tasks List -->
                     <div class="card taken-lijst-container">
                         <div id="taken-selectie-grid" class="taken-selectie-grid">
-                            <p class="empty-state">Selecteer een docent om taken te zien</p>
+                            <p class="empty-state">Nog geen taken aangemaakt in Takenbeheer</p>
                         </div>
                     </div>
                 </div>
@@ -765,12 +794,12 @@
                             <div class="docent-selector-inline">
                                 <label for="select-docent">Teamlid:</label>
                                 <select id="select-docent">
-                                    <option value="">-- Selecteer jezelf --</option>
+                                    <option value="">-- Selecteer teamlid --</option>
                                 </select>
                             </div>
                         </div>
                         <div id="mijn-overzicht-grid" class="klassen-grid">
-                            <p class="empty-state">Selecteer een docent om je overzicht te zien</p>
+                            <p class="empty-state">Selecteer een teamlid om het overzicht te zien</p>
                         </div>
                     </div>
                     <div class="card mijn-overzicht-card">
@@ -783,7 +812,7 @@
             </section>
 
             <!-- Dashboard View -->
-            <section class="view" id="view-dashboard">
+            <section class="view active" id="view-dashboard">
                 <div class="view-header dashboard-header-compact">
                     <!-- Dashboard Niveau Tabs -->
                     <div class="dashboard-niveau-tabs-compact">
@@ -831,11 +860,15 @@
                         <select id="filter-vak" class="dashboard-filter-dropdown" onchange="renderDashboardLessen()">
                             <option value="alle">Alle vakken</option>
                         </select>
+                        <button type="button" id="filter-only-open-btn" class="btn-only-open" onclick="toggleDashboardOnlyOpen()" title="Toon alleen lessen waar nog eenheden openstaan">
+                            ⚠️ Alleen openstaand
+                        </button>
                     </div>
                 </div>
 
                 <!-- Niveau 1: Lessen -->
                 <div class="dashboard-niveau active" id="dashboard-niveau-1">
+                    <div class="brush-bar-slot" data-bar-id="dashboard-brush-bar"></div>
                     <div class="dashboard-lessen-grid" id="dashboard-lessen-grid">
                         <p class="empty-state">Selecteer een leerjaar om het lessenoverzicht te zien</p>
                     </div>
@@ -984,8 +1017,8 @@
                             data-value="niet-splitsbaar">niet splitsbaar</span>
                         <input type="hidden" id="edit-vak-splitsbaar-value" value="true">
                     </div>
-                    <small class="form-hint" id="edit-splitsbaar-hint">Docenten kunnen eenheden
-                        selecteren</small>
+                    <small class="form-hint" id="edit-splitsbaar-hint">Kan over meerdere teamleden worden
+                        verdeeld</small>
                 </div>
 
                 <div class="modal-footer">
@@ -1117,8 +1150,13 @@
                 <input type="hidden" id="edit-docent-id">
 
                 <div class="form-group">
-                    <label for="edit-docent-naam">Naam</label>
+                    <label for="edit-docent-naam">Naam (afkorting) *</label>
                     <input type="text" id="edit-docent-naam" required>
+                </div>
+
+                <div class="form-group">
+                    <label for="edit-docent-type">Docenttype (optioneel)</label>
+                    <input type="text" id="edit-docent-type" placeholder="bijv. AVO, Vakdocent">
                 </div>
 
                 <div class="modal-form-row">
@@ -1128,7 +1166,7 @@
                     </div>
                     <div class="form-group">
                         <label for="edit-docent-inhouding">Inhouding (FTE)</label>
-                        <input type="number" id="edit-docent-inhouding" min="0" max="1" step="0.01">
+                        <input type="number" id="edit-docent-inhouding" min="0" max="1.5" step="0.01">
                     </div>
                 </div>
 
@@ -1200,28 +1238,10 @@
                     <div class="form-group">
                         <label for="edit-user-role">Rol</label>
                         <select id="edit-user-role" required>
-                            <option value="teamlid">Teamlid</option>
                             <option value="teamleider">Teamleider</option>
                             <option value="onderwijsplanner">Onderwijsplanner</option>
                             <option value="admin">Admin</option>
                         </select>
-                    </div>
-                </div>
-
-                <div class="modal-form-row">
-                    <div class="form-group">
-                        <label for="edit-user-fte">Aanstelling (Bruto)</label>
-                        <input type="number" id="edit-user-fte" min="0" max="1.5" step="0.01">
-                    </div>
-                    <div class="form-group">
-                        <label for="edit-user-inhouding">Inhouding</label>
-                        <input type="number" id="edit-user-inhouding" min="0" max="1.5" step="0.01" placeholder="0.0">
-                    </div>
-                </div>
-                <div class="modal-form-row">
-                    <div class="form-group">
-                        <label for="edit-user-docenttype">Docenttype</label>
-                        <input type="text" id="edit-user-docenttype" placeholder="Bijv. AVO">
                     </div>
                 </div>
 
@@ -1345,6 +1365,15 @@
         </div>
     </div>
 
+    <!-- Quick-Assign Popover (shared across Lessen, Dashboard Lessen, Taken) -->
+    <div id="quick-assign-popover" class="qa-popover" style="display: none;" role="dialog" aria-label="Snel teamlid koppelen"></div>
+
+    <!-- Floating Live Urenbonnetje Widget (shown on Lessen & Dashboard Lessen) -->
+    <div id="urenbonnetje-widget" class="urenbonnetje-widget" style="display: none;" aria-label="Live urenbonnetje"></div>
+
+    <!-- Subtle Toast Notification -->
+    <div id="app-toast" class="app-toast" aria-live="polite"></div>
+
     <!-- Login Modal -->
     <div id="login-modal" class="modal" style="display: none;">
         <div class="modal-backdrop"></div>
@@ -1352,6 +1381,7 @@
             <div class="login-header">
                 <img src="assets/logo-transparant.png" alt="Werkverdelingsapp Logo" class="login-logo-img">
                 <h2>werkverdelingsapp</h2>
+                <p>Toegang voor admin, teamleiders &amp; planners</p>
             </div>
             <form id="login-form" class="login-form" onsubmit="handleLogin(event)">
                 <div class="form-group">
@@ -1371,7 +1401,7 @@
         </div>
     </div>
 
-    <script src="app.js?v=1.0"></script>
+    <script src="app.js?v=2.2"></script>
 </body>
 
 </html>

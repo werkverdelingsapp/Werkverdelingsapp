@@ -10,6 +10,44 @@
 let currentAuthUser = null;
 let currentUserProfile = null;
 let authInitialized = false;
+let pendingLoginError = null;
+
+// Allowed login roles (individual teamleden can no longer log in)
+function isAuthorizedRole(rol) {
+    return rol === 'admin' || rol === 'teamleider' || rol === 'onderwijsplanner';
+}
+
+// Normalize a docent object so legacy and new records share the exact same shape
+function normalizeDocent(d) {
+    const naam = (d.naam || d.afkorting || '').trim();
+    const afkorting = (d.afkorting || naam).trim();
+    const bruto = Number.isFinite(parseFloat(d.aanstellingBruto))
+        ? parseFloat(d.aanstellingBruto)
+        : (Number.isFinite(parseFloat(d.FTE)) ? parseFloat(d.FTE) : (Number.isFinite(parseFloat(d.aanstelling)) ? parseFloat(d.aanstelling) : 1.0));
+    const inhouding = Number.isFinite(parseFloat(d.inhouding)) ? parseFloat(d.inhouding) : 0;
+    const netto = Math.max(0, bruto - inhouding);
+    return {
+        id: d.id || generateId(),
+        naam: naam,
+        afkorting: afkorting,
+        aanstellingBruto: bruto,
+        inhouding: inhouding,
+        aanstelling: netto,
+        docenttype: d.docenttype || '',
+        kleur: d.kleur || getRandomColor()
+    };
+}
+
+// Shared docent sorting: by 2nd letter onwards, then 1st letter
+function sortDocenten(list) {
+    return [...(list || [])].sort((a, b) => {
+        const nameA = (a.naam || a.afkorting || '').toLowerCase();
+        const nameB = (b.naam || b.afkorting || '').toLowerCase();
+        const keyA = nameA.slice(1) + nameA.charAt(0);
+        const keyB = nameB.slice(1) + nameB.charAt(0);
+        return keyA.localeCompare(keyB, 'nl');
+    });
+}
 
 // Wait for Firebase to be ready
 function waitForFirebase() {
@@ -26,7 +64,7 @@ function waitForFirebase() {
 async function initFirebaseAuth() {
     await waitForFirebase();
 
-    const { onAuthStateChanged } = window.firebaseFunctions;
+    const { onAuthStateChanged, signOut } = window.firebaseFunctions;
     const auth = window.firebaseAuth;
 
     onAuthStateChanged(auth, async (user) => {
@@ -39,6 +77,16 @@ async function initFirebaseAuth() {
 
             // Fetch user profile from Firestore
             await fetchUserProfile(user.uid);
+
+            // Block individual teamleden from logging in
+            if (!isAuthorizedRole(state.currentUser.rol)) {
+                console.warn('Access denied for role:', state.currentUser.rol);
+                pendingLoginError = 'Individuele teamleden kunnen niet meer inloggen. Alleen admins, teamleiders en planners hebben toegang.';
+                currentAuthUser = null;
+                currentUserProfile = null;
+                await signOut(auth);
+                return;
+            }
 
             console.log('Loading team data for teamId:', state.teamId);
 
@@ -60,7 +108,6 @@ async function initFirebaseAuth() {
             // Render save states from Firestore
             renderSavedStatesFirestore();
 
-
             // Load user management data (only for admins)
             if (isUserAdmin()) {
                 loadTeamsDropdown();
@@ -72,20 +119,13 @@ async function initFirebaseAuth() {
                 setupTeamSwitcher();
             }
 
-            // Update read-only toggle UI
-            updateReadOnlyToggleUI();
-
-            // Apply read-only restrictions if user is teamlid
-            applyReadOnlyRestrictions();
-
             // Reset view states for new user session
-            klassenState.geselecteerdeDocent = null;
             klassenState.geselecteerdLeerjaar = null;
             klassenState.geselecteerdeKlas = null;
+            klassenState.geselecteerdVak = 'alle';
             state.geselecteerdeDocent = null; // Verdeling tab
-            if (typeof takenViewState !== 'undefined') {
-                takenViewState.geselecteerdeDocent = null;
-            }
+            clearBrushMode();
+            closeQuickAssignPopover();
 
             // Render everything
             renderAll();
@@ -169,6 +209,14 @@ function showLoginModal() {
 
     if (modal) {
         modal.style.display = 'flex';
+        const errorEl = document.getElementById('login-error');
+        if (errorEl) {
+            if (pendingLoginError) {
+                errorEl.textContent = pendingLoginError;
+                errorEl.style.display = 'block';
+                pendingLoginError = null;
+            }
+        }
         // Focus on first input
         setTimeout(() => {
             const firstInput = modal.querySelector('input');
@@ -389,11 +437,10 @@ async function loadTeamDataFromFirestore() {
             // Load team data into state
             state.leerjaren = data.leerjaren || [];
             state.vakken = data.vakken || [];
-            state.docenten = data.docenten || [];
+            state.docenten = (data.docenten || []).map(normalizeDocent);
             state.toewijzingen = data.toewijzingen || [];
             state.taken = data.taken || [];
             state.docentTaken = data.docentTaken || [];
-            state.readOnlyMode = data.readOnlyMode || false;
 
             // Get schooljaarId (new) or schooljaar (legacy)
             state.schooljaarId = data.schooljaarId || data.schooljaar || '';
@@ -422,11 +469,7 @@ async function loadTeamDataFromFirestore() {
                 state.wekenPerPeriode = data.wekenPerPeriode || { 1: 10, 2: 10, 3: 10, 4: 10 };
             }
 
-            console.log('Team data loaded from Firestore:', state.teamId, 'schooljaar:', state.schooljaarId);
-
-            // Sync users to docenten state (Single Source of Truth)
-            // This ensures we have the latest user list as docenten
-            await syncUsersToDocentenState();
+            console.log('Team data loaded from Firestore:', state.teamId, 'schooljaar:', state.schooljaarId, 'docenten:', state.docenten.length);
 
             return true;
         } else {
@@ -468,7 +511,6 @@ async function saveTeamDataToFirestore() {
             wekenPerPeriode: state.wekenPerPeriode,
             taken: state.taken,
             docentTaken: state.docentTaken,
-            readOnlyMode: state.readOnlyMode || false,
             lastModified: new Date().toISOString(),
             lastModifiedBy: currentAuthUser.uid
         };
@@ -508,7 +550,7 @@ function subscribeToTeamData() {
 
                     state.leerjaren = data.leerjaren || [];
                     state.vakken = data.vakken || [];
-                    state.docenten = data.docenten || [];
+                    state.docenten = (data.docenten || []).map(normalizeDocent);
                     state.toewijzingen = data.toewijzingen || [];
                     state.basisweken = data.basisweken || { 1: 8, 2: 8, 3: 8, 4: 8 };
                     state.wekenPerPeriode = data.wekenPerPeriode || { 1: 10, 2: 10, 3: 10, 4: 10 };
@@ -532,103 +574,8 @@ function subscribeToTeamData() {
     }
 }
 
-// Sync Users collection to Docenten state (Single Source of Truth)
-async function syncUsersToDocentenState() {
-    if (!state.teamId || state.teamId === 'default-team') return;
-
-    try {
-        const { collection, query, where, getDocs } = window.firebaseFunctions;
-        const db = window.firebaseDb;
-        const q = query(collection(db, 'users'), where('teamId', '==', state.teamId));
-        const snapshot = await getDocs(q);
-
-        if (snapshot.empty) {
-            console.log("No users found for team, keeping existing docenten state");
-            return;
-        }
-
-        const newDocenten = [];
-        const existingDocenten = state.docenten || [];
-
-        snapshot.forEach(doc => {
-            const userData = doc.data();
-            const userId = doc.id;
-            // Prefer afkorting as requested, fallback to naam or email part
-            const displayName = userData.afkorting || userData.naam || '';
-            const afkorting = userData.afkorting || '';
-
-            // Find existing docent to preserve color
-            // Try ID match first, then Afkorting match (migration scenario)
-            let existing = existingDocenten.find(d => d.id === userId);
-
-            if (!existing && afkorting) {
-                existing = existingDocenten.find(d => d.afkorting && d.afkorting.toLowerCase() === afkorting.toLowerCase());
-                if (existing) {
-                    // Migration needed! Found docent with same afkorting but different ID
-                    console.log(`Migrating docent ${afkorting}: ${existing.id} -> ${userId}`);
-                    migrateAssignments(existing.id, userId);
-                }
-            }
-
-            const bruto = parseFloat(userData.aanstellingBruto) || parseFloat(userData.FTE) || 1.0;
-            const inhouding = parseFloat(userData.inhouding) || 0.0;
-            const netto = Math.max(0, bruto - inhouding);
-
-            newDocenten.push({
-                id: userId, // Always use Auth ID
-                naam: displayName,
-                afkorting: afkorting,
-                aanstellingBruto: bruto,
-                inhouding: inhouding,
-                aanstelling: netto, // Used for calculations (Netto FTE)
-                kleur: existing?.kleur || getRandomColor()
-            });
-        });
-
-        // Sort by afkorting/naam
-        newDocenten.sort((a, b) => a.naam.localeCompare(b.naam));
-
-        // Update state
-        state.docenten = newDocenten;
-        console.log("Synced docenten from users:", state.docenten.length);
-
-        // Save updated state to Firestore team data
-        // This ensures the read-model (team doc) is up to date with the users collection
-        saveTeamDataToFirestore();
-
-        // Re-render
-        renderDocentenLijst();
-        renderAll();
-
-    } catch (err) {
-        console.error("Error syncing users to docenten:", err);
-    }
-}
-
-function migrateAssignments(oldId, newId) {
-    if (!oldId || !newId || oldId === newId) return;
-
-    let count = 0;
-    // Migrate leseenheden
-    state.toewijzingen.forEach(t => {
-        if (t.docentId === oldId) {
-            t.docentId = newId;
-            count++;
-        }
-    });
-
-    // Migrate taak toewijzingen
-    // Check if docentTaken array exists
-    if (state.docentTaken && Array.isArray(state.docentTaken)) {
-        const dt = state.docentTaken.find(d => d.docentId === oldId);
-        if (dt) {
-            dt.docentId = newId;
-            count++;
-        }
-    }
-
-    if (count > 0) console.log(`Migrated ${count} assignments and data from ${oldId} to ${newId}`);
-}
+// Teamleden (docenten) are now stored directly inside teams/{teamId}.docenten,
+// completely independent from Firebase Auth login accounts (admin/teamleider/planner).
 
 // ============================================
 // SAVE STATES (Firestore)
@@ -1164,13 +1111,13 @@ async function loadTeamsList() {
         });
 
         container.innerHTML = teams.map(team => {
-            const userCount = userCountByTeam[team.id] || 0;
+            const docentCount = Array.isArray(team.docenten) ? team.docenten.length : 0;
             const schooljaarId = team.schooljaarId || team.schooljaar || '';
             const schooljaarDisplay = schooljaarId ? `'${schooljaarId}` : '';
             return `
                 <div class="team-row">
                     <span class="team-name">${escapeHtml(team.naam || team.id)} ${schooljaarDisplay}</span>
-                    <span class="team-users">${userCount} 👤</span>
+                    <span class="team-users" title="Aantal teamleden">${docentCount} 👥</span>
                     <span class="team-actions">
                         <button class="btn-icon-small" onclick="editTeamSettings('${team.id}')" title="Wijzigen">✏️</button>
                         <button class="btn-icon-small" onclick="duplicateTeam('${team.id}')" title="Dupliceren">📑</button>
@@ -1424,18 +1371,10 @@ async function executeDuplicateTeam() {
             newTeamData.toewijzingen = [];
             newTeamData.docentTaken = [];
         } else {
-            // Filter toewijzingen to only include existing team members
-            const { collection, getDocs, query, where } = window.firebaseFunctions;
-
-            // Get all users that belong to the source team
-            const usersSnapshot = await getDocs(collection(db, 'users'));
-            const validTeamMemberIds = new Set();
-            usersSnapshot.forEach(userDoc => {
-                const userData = userDoc.data();
-                if (userData.teamId === sourceTeamId) {
-                    validTeamMemberIds.add(userDoc.id);
-                }
-            });
+            // Filter toewijzingen to only include existing team members in sourceTeam.docenten
+            const validTeamMemberIds = new Set(
+                (sourceTeam.docenten || []).map(d => d.id).filter(Boolean)
+            );
 
             // Filter toewijzingen - only keep those with valid team members
             if (sourceTeam.toewijzingen && Array.isArray(sourceTeam.toewijzingen)) {
@@ -1449,16 +1388,6 @@ async function executeDuplicateTeam() {
                 newTeamData.docentTaken = sourceTeam.docentTaken.filter(dt => {
                     return dt.docentId && validTeamMemberIds.has(dt.docentId);
                 });
-            }
-
-            // Log how many were filtered
-            const originalToewijzingen = (sourceTeam.toewijzingen || []).length;
-            const keptToewijzingen = (newTeamData.toewijzingen || []).length;
-            const originalDocentTaken = (sourceTeam.docentTaken || []).length;
-            const keptDocentTaken = (newTeamData.docentTaken || []).length;
-
-            if (originalToewijzingen !== keptToewijzingen || originalDocentTaken !== keptDocentTaken) {
-                console.log(`Toewijzingen gefilterd: ${originalToewijzingen} -> ${keptToewijzingen}, DocentTaken: ${originalDocentTaken} -> ${keptDocentTaken}`);
             }
         }
 
@@ -1566,15 +1495,12 @@ async function loadUsersList() {
             return sortKeyA.localeCompare(sortKeyB);
         });
 
-        // Build header row
+        // Build header row (login accounts only — teamleden FTE are managed under Teamleden)
         const headerRow = `
             <div class="user-row user-row-header">
                 <span>Afkorting</span>
-                <span>Docenttype</span>
                 <span>Team</span>
                 <span>Rol</span>
-                <span>FTE</span>
-                <span>Inh.</span>
                 <span>Laatst gezien</span>
                 <span></span>
             </div>
@@ -1611,32 +1537,35 @@ async function loadUsersList() {
             return `<span class="last-seen ${cssClass}">${text}</span>`;
         };
 
+        // Put authorized login roles first, legacy blocked 'teamlid' accounts below
+        users.sort((a, b) => {
+            const authA = isAuthorizedRole(a.rol) ? 0 : 1;
+            const authB = isAuthorizedRole(b.rol) ? 0 : 1;
+            if (authA !== authB) return authA - authB;
+            const afkA = (a.afkorting || a.naam || '').toLowerCase();
+            const afkB = (b.afkorting || b.naam || '').toLowerCase();
+            const sortKeyA = afkA.substring(1) + afkA.charAt(0);
+            const sortKeyB = afkB.substring(1) + afkB.charAt(0);
+            return sortKeyA.localeCompare(sortKeyB);
+        });
+
         container.innerHTML = headerRow + users.map(user => {
             const rolLabels = {
                 'admin': 'Admin',
                 'teamleider': 'Teamleider',
                 'onderwijsplanner': 'Onderwijsplanner',
-                'teamlid': 'Teamlid'
+                'teamlid': 'Teamlid (geblokkeerd)'
             };
-            const rolLabel = rolLabels[user.rol] || 'Teamlid';
+            const isBlocked = !isAuthorizedRole(user.rol);
+            const rolLabel = rolLabels[user.rol] || 'Teamlid (geblokkeerd)';
             const teamLabel = user.teamId || '-';
-
-            // Calculate netto FTE and display with necessary decimals
-            const bruto = parseFloat(user.aanstellingBruto) || parseFloat(user.FTE) || 0;
-            const inhouding = parseFloat(user.inhouding) || 0;
-            const nettoFte = bruto - inhouding;
-            const fteDisplay = bruto > 0 ? parseFloat(nettoFte.toFixed(4)).toString() : '-';
-            const inhDisplay = inhouding > 0 ? `-${parseFloat(inhouding.toFixed(4))}` : '-';
             const lastSeenDisplay = formatLastSeen(user.lastSeen);
 
             return `
-                <div class="user-row">
+                <div class="user-row ${isBlocked ? 'user-row-blocked' : ''}">
                     <span class="afkorting">${escapeHtml(user.afkorting || '')}</span>
-                    <span class="docenttype">${escapeHtml(user.docenttype || '')}</span>
                     <span class="team">${escapeHtml(teamLabel)}</span>
-                    <span class="role">${rolLabel}</span>
-                    <span class="fte">${fteDisplay}</span>
-                    <span class="inhouding">${inhDisplay}</span>
+                    <span class="role ${isBlocked ? 'role-blocked' : ''}">${rolLabel}</span>
                     <span class="last-seen-cell">${lastSeenDisplay}</span>
                     <span class="actions">
                         <button onclick="editUser('${user.id}')" title="Bewerken">✏️</button>
@@ -1646,24 +1575,18 @@ async function loadUsersList() {
             `;
         }).join('');
 
-        // Sync users to docenten state to ensure app is up to date immediately
-        await syncUsersToDocentenState();
-
     } catch (error) {
         console.error('Error loading users:', error);
         container.innerHTML = '<p class="empty-state">Fout bij laden</p>';
     }
 }
 
-// Create new user
+// Create new login user (admin / teamleider / onderwijsplanner)
 async function createNewUser() {
     const afkorting = document.getElementById('new-user-afkorting').value.trim().toLowerCase();
     const password = document.getElementById('new-user-password').value;
     const rol = document.getElementById('new-user-role').value;
     const teamId = document.getElementById('new-user-team').value;
-    const aanstellingBruto = parseFloat(document.getElementById('new-user-fte').value) || 1.0;
-    const inhouding = parseFloat(document.getElementById('new-user-inhouding').value) || 0.0;
-    const docenttype = document.getElementById('new-user-docenttype').value.trim();
 
     // Generate internal email from afkorting
     const email = `${afkorting}@werkverdelings.app`;
@@ -1674,53 +1597,53 @@ async function createNewUser() {
         return;
     }
 
+    if (!isAuthorizedRole(rol)) {
+        alert('Alleen rollen Admin, Teamleider en Planner kunnen inloggen.');
+        return;
+    }
+
     if (password.length < 6) {
         alert('Wachtwoord moet minimaal 6 tekens zijn');
         return;
     }
 
     try {
-        const { createUserWithEmailAndPassword } = window.firebaseFunctions;
-        const { doc, setDoc } = window.firebaseFunctions;
-        const auth = window.firebaseAuth;
+        const { createUserWithEmailAndPassword, signOut, doc, setDoc } = window.firebaseFunctions;
+        const primaryAuth = window.firebaseAuth;
+        const creatorAuth = window.firebaseSecondaryAuth || primaryAuth;
         const db = window.firebaseDb;
+        const currentUser = primaryAuth.currentUser;
 
-        // Note: Creating a user will sign them in automatically
-        // We need to store current user first
-        const currentUser = auth.currentUser;
-
-        // Create Firebase Auth account
-        const userCredential = await createUserWithEmailAndPassword(auth, email, password);
+        // Create Firebase Auth account on secondary auth so admin stays signed in
+        const userCredential = await createUserWithEmailAndPassword(creatorAuth, email, password);
         const newUserId = userCredential.user.uid;
 
-        // Create Firestore user profile
+        // Create Firestore user profile (written using primary admin session)
         await setDoc(doc(db, 'users', newUserId), {
             email: email,
             naam: afkorting,
             afkorting: afkorting,
             rol: rol,
             teamId: teamId,
-            aanstellingBruto: aanstellingBruto,
-            inhouding: inhouding,
-            FTE: aanstellingBruto - inhouding, // Store netto FTE for backward compatibility/badge display
-            docenttype: docenttype || '',
             createdAt: new Date().toISOString(),
             createdBy: currentUser?.uid || 'unknown'
         });
 
-        console.log('User created:', afkorting);
+        console.log('Login user created:', afkorting, rol);
 
         // Clear form
         document.getElementById('new-user-afkorting').value = '';
         document.getElementById('new-user-password').value = '';
-        document.getElementById('new-user-fte').value = '';
-        document.getElementById('new-user-inhouding').value = '';
-        document.getElementById('new-user-docenttype').value = '';
 
-        // Sign out the new user (we're now logged in as them) and show login modal
-        const { signOut } = window.firebaseFunctions;
-        await signOut(auth);
-        showLoginModal();
+        // Clean up secondary auth session without disturbing admin session
+        if (creatorAuth !== primaryAuth) {
+            await signOut(creatorAuth);
+            await loadUsersList();
+            alert(`Inlogaccount "${afkorting}" (${rol}) is aangemaakt!`);
+        } else {
+            await signOut(primaryAuth);
+            showLoginModal();
+        }
 
     } catch (error) {
         console.error('Error creating user:', error);
@@ -1728,10 +1651,10 @@ async function createNewUser() {
         let message = 'Er ging iets mis bij het aanmaken.';
         switch (error.code) {
             case 'auth/email-already-in-use':
-                message = 'Dit e-mailadres is al in gebruik.';
+                message = 'Deze afkorting heeft al een inlogaccount.';
                 break;
             case 'auth/invalid-email':
-                message = 'Ongeldig e-mailadres.';
+                message = 'Ongeldige afkorting.';
                 break;
             case 'auth/weak-password':
                 message = 'Wachtwoord is te zwak (min. 6 tekens).';
@@ -1760,10 +1683,8 @@ async function editUser(userId) {
 
         document.getElementById('edit-user-id').value = userId;
         document.getElementById('edit-user-afkorting').value = userData.afkorting || '';
-        document.getElementById('edit-user-role').value = userData.rol;
-        document.getElementById('edit-user-fte').value = userData.aanstellingBruto || userData.FTE || 1.0;
-        document.getElementById('edit-user-inhouding').value = userData.inhouding || 0.0;
-        document.getElementById('edit-user-docenttype').value = userData.docenttype || '';
+        const roleSelect = document.getElementById('edit-user-role');
+        roleSelect.value = isAuthorizedRole(userData.rol) ? userData.rol : 'teamleider';
 
         // Populate teams dropdown in edit modal by copying options from the creation form
         const editTeamSelect = document.getElementById('edit-user-team');
@@ -1790,9 +1711,6 @@ async function saveEditUser() {
     const userId = document.getElementById('edit-user-id').value;
     const teamId = document.getElementById('edit-user-team').value;
     const rol = document.getElementById('edit-user-role').value;
-    const aanstellingBruto = parseFloat(document.getElementById('edit-user-fte').value) || 1.0;
-    const inhouding = parseFloat(document.getElementById('edit-user-inhouding').value) || 0.0;
-    const docenttype = document.getElementById('edit-user-docenttype').value.trim();
 
     if (!userId || !teamId || !rol) {
         alert('Vul alle verplichte velden in');
@@ -1807,10 +1725,6 @@ async function saveEditUser() {
         const updates = {
             teamId: teamId,
             rol: rol,
-            aanstellingBruto: aanstellingBruto,
-            inhouding: inhouding,
-            FTE: aanstellingBruto - inhouding, // Netto FTE for compatibility
-            docenttype: docenttype,
             lastModified: new Date().toISOString()
         };
 
@@ -1845,45 +1759,14 @@ async function deleteUser(userId) {
         const userData = userDoc.data();
         const userAfkorting = userData.afkorting || userData.naam || 'deze gebruiker';
 
-        // Check if user has any assignments in the team data
-        // Find docent by matching afkorting or ID
-        const hasAssignments = state.toewijzingen?.some(t =>
-            t.docentId === userId ||
-            state.docenten.find(d => d.id === t.docentId && d.afkorting === userData.afkorting)
-        );
-
-        const hasTasks = state.docentTaken?.some(dt =>
-            dt.docentId === userId ||
-            state.docenten.find(d => d.id === dt.docentId && d.afkorting === userData.afkorting)
-        );
-
-        if (hasAssignments || hasTasks) {
-            alert(`Kan "${userAfkorting}" niet verwijderen: deze gebruiker heeft nog toewijzingen (lessen of taken).\n\nVerwijder eerst alle toewijzingen van deze gebruiker.`);
-            return;
-        }
-
-        // Double confirmation
-        if (!confirm(`Weet je zeker dat je "${userAfkorting}" wilt verwijderen?\n\nDit verwijdert het profiel uit de database.`)) {
-            return;
-        }
-
-        if (!confirm('⚠️ LAATSTE WAARSCHUWING ⚠️\n\nHet inlogaccount (Auth) moet apart in de Firebase Console worden verwijderd.\n\nDoorgaan met verwijderen van het profiel?')) {
+        if (!confirm(`Weet je zeker dat je het inlogprofiel van "${userAfkorting}" wilt verwijderen?\n\nEventuele teamleden en les-toewijzingen blijven onaangeroerd. Het Auth-account kan eventueel apart in de Firebase Console verwijderd worden.`)) {
             return;
         }
 
         // Delete user profile
         await deleteDoc(doc(db, 'users', userId));
 
-        // Also remove from local docenten state if present
-        const docentIndex = state.docenten.findIndex(d => d.id === userId || d.afkorting === userData.afkorting);
-        if (docentIndex >= 0) {
-            state.docenten.splice(docentIndex, 1);
-            await saveTeamDataToFirestore();
-        }
-
-        console.log('User deleted:', userId);
-        alert(`"${userAfkorting}" is verwijderd.`);
-
+        console.log('Login user profile deleted:', userId);
         await loadUsersList();
 
     } catch (err) {
@@ -1901,78 +1784,18 @@ function isUserAdmin() {
     return currentUserProfile?.rol === 'admin' || currentUserProfile?.isAdmin === true;
 }
 
-// Check if current user can edit data (not just view)
-// Admin, teamleider, onderwijsplanner can always edit
-// Teamlid can only edit when viewing their own data
-function canUserEdit(selectedDocentId = null) {
-    const role = state.currentUser.rol;
-
-    if (isUserAdmin() || role === 'teamleider' || role === 'onderwijsplanner') {
-        return true;
-    }
-
-    // Teamlid: check if viewing their own docent
-    if (role === 'teamlid') {
-        const myDocentId = getCurrentUserDocentId();
-
-        // If explicit docent ID provided, use that
-        if (selectedDocentId) {
-            return selectedDocentId === myDocentId;
-        }
-
-        // Fallback: check all possible view states
-        // For klassen/lessen view
-        if (typeof klassenState !== 'undefined' && klassenState.geselecteerdeDocent) {
-            return klassenState.geselecteerdeDocent === myDocentId;
-        }
-        // For taken view
-        if (typeof takenViewState !== 'undefined' && takenViewState.geselecteerdeDocent) {
-            return takenViewState.geselecteerdeDocent === myDocentId;
-        }
-        // For niveau-3/verdeling view
-        if (state.geselecteerdeDocent) {
-            return state.geselecteerdeDocent === myDocentId;
-        }
-
-        return false; // Default: if we can't determine, don't allow edit
-    }
-
-    return true; // Fallback for unknown roles
+// All logged-in users (admin, teamleider, onderwijsplanner) can edit team data
+function canUserEdit() {
+    return isAuthorizedRole(state.currentUser.rol);
 }
 
-// Find the docent ID that matches the current user
+// Keep stub returning null since login accounts are separate from teamleden
 function getCurrentUserDocentId() {
-    if (!currentAuthUser) return null;
-
-    // Direct match: docent.id === user's Auth UID (since sync uses Auth UID as docent ID)
-    const matchingDocent = state.docenten.find(d => d.id === currentAuthUser.uid);
-
-    if (matchingDocent) {
-        return matchingDocent.id;
-    }
-
-    // Fallback: try matching by afkorting (for users created before sync)
-    if (currentUserProfile?.afkorting) {
-        const userAfkorting = currentUserProfile.afkorting.toLowerCase();
-        const fallbackMatch = state.docenten.find(d =>
-            d.afkorting?.toLowerCase() === userAfkorting
-        );
-        return fallbackMatch?.id || null;
-    }
-
     return null;
 }
 
-// Check if user is viewing their own data
 function isViewingOwnData() {
-    const myDocentId = getCurrentUserDocentId();
-    if (!myDocentId) return true; // Can't determine, allow editing
-
-    const selectedDocentId = klassenState?.geselecteerdeDocent ||
-        takenViewState?.geselecteerdeDocent ||
-        state.geselecteerdeDocent;
-
-    return !selectedDocentId || selectedDocentId === myDocentId;
+    return true;
 }
 
 // Setup team switcher for admins
@@ -2052,9 +1875,11 @@ async function switchActiveTeam(teamId) {
     // For "all teams" view, state is already cleared above
 
     // Reset view states
-    klassenState.geselecteerdeDocent = null;
     klassenState.geselecteerdLeerjaar = null;
-    klassenState.geselecteerdPeriode = null;
+    klassenState.geselecteerdeKlas = null;
+    klassenState.geselecteerdVak = 'alle';
+    clearBrushMode();
+    closeQuickAssignPopover();
 
     // Reload save states
     await renderSavedStatesFirestore();
@@ -2064,102 +1889,8 @@ async function switchActiveTeam(teamId) {
 
     // Update UI indicators
     updateUserIndicator();
-    updateReadOnlyToggleUI();
-    applyReadOnlyRestrictions();
 
     console.log('Team switch complete, now viewing:', state.teamId);
-}
-
-// Toggle read-only mode for teamleden
-async function toggleTeamReadOnlyMode() {
-    if (!isUserAdmin()) {
-        alert('Je hebt geen toegang tot deze functie.');
-        return;
-    }
-
-    if (!state.teamId || state.teamId === 'default-team' || state.teamId === 'all-teams') {
-        alert('Selecteer eerst een team om read-only modus in te stellen.');
-        return;
-    }
-
-    try {
-        // Toggle the state
-        state.readOnlyMode = !state.readOnlyMode;
-
-        // Save to Firestore
-        const { doc, updateDoc } = window.firebaseFunctions;
-        const db = window.firebaseDb;
-
-        await updateDoc(doc(db, 'teams', state.teamId), {
-            readOnlyMode: state.readOnlyMode
-        });
-
-        // Update UI
-        updateReadOnlyToggleUI();
-        applyReadOnlyRestrictions();
-
-        console.log('Read-only mode', state.readOnlyMode ? 'enabled' : 'disabled', 'for team:', state.teamId);
-
-        // Show confirmation
-        const statusText = state.readOnlyMode ? 'ingeschakeld' : 'uitgeschakeld';
-        alert(`Read-only modus ${statusText} voor teamleden van dit team.`);
-
-    } catch (error) {
-        console.error('Error toggling read-only mode:', error);
-        alert('Er ging iets mis bij het wijzigen van de read-only modus.');
-        // Revert state on error
-        state.readOnlyMode = !state.readOnlyMode;
-    }
-}
-
-// Helper: Check if current user is in read-only mode
-function isUserInReadOnlyMode() {
-    return state.currentUser?.rol === 'teamlid' && (state.readOnlyMode === true);
-}
-
-// Helper: Update read-only toggle button UI
-function updateReadOnlyToggleUI() {
-    const toggleContainer = document.getElementById('readonly-toggle-container');
-    const toggleBtn = document.getElementById('readonly-toggle-btn');
-    const statusSpan = document.getElementById('readonly-status');
-
-    if (!toggleContainer || !toggleBtn || !statusSpan) return;
-
-    // Show toggle only for admins with a valid team selected
-    if (isUserAdmin() && state.teamId && state.teamId !== 'default-team' && state.teamId !== 'all-teams') {
-        toggleContainer.style.display = '';
-
-        // Update button state
-        if (state.readOnlyMode) {
-            toggleBtn.classList.add('active');
-            statusSpan.textContent = 'AAN';
-        } else {
-            toggleBtn.classList.remove('active');
-            statusSpan.textContent = 'UIT';
-        }
-    } else {
-        toggleContainer.style.display = 'none';
-    }
-}
-
-// Helper: Apply read-only restrictions for teamleden
-function applyReadOnlyRestrictions() {
-    const isReadOnly = isUserInReadOnlyMode();
-
-    // Show/hide read-only labels
-    const klassenLabel = document.getElementById('klassen-readonly-label');
-    const takenLabel = document.getElementById('taken-readonly-label');
-
-    if (klassenLabel) {
-        klassenLabel.style.display = isReadOnly ? '' : 'none';
-    }
-    if (takenLabel) {
-        takenLabel.style.display = isReadOnly ? '' : 'none';
-    }
-
-    // Note: We do NOT disable the selection dropdowns
-    // Teamleden need to select to VIEW data
-    // Instead, we block the actual assignment changes in the click handlers
 }
 
 // Load all save states for admins (across all teams)
@@ -2230,24 +1961,60 @@ function generateId() {
 }
 
 // ============================================
-// LOCAL STORAGE
+// HIGH-SPEED STATE INDEX & LOCAL STORAGE
 // ============================================
 
-function saveToLocalStorage() {
-    localStorage.setItem('werkverdelingsapp-state', JSON.stringify(state));
-    showSaveIndicator();
+let _stateIndex = null;
+let _localSaveTimer = null;
+let _cachedAdminHoverText = null;
+
+function invalidateStateIndex() {
+    _stateIndex = null;
+}
+
+function flushLocalStorageSave() {
+    if (_localSaveTimer) {
+        clearTimeout(_localSaveTimer);
+        _localSaveTimer = null;
+    }
+    try {
+        localStorage.setItem('werkverdelingsapp-state', JSON.stringify(state));
+    } catch (e) {
+        console.warn('localStorage save failed:', e);
+    }
+}
+
+window.addEventListener('beforeunload', () => {
+    if (_localSaveTimer) flushLocalStorageSave();
+});
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && _localSaveTimer) {
+        flushLocalStorageSave();
+    }
+});
+
+function saveToLocalStorage(immediate = false) {
+    invalidateStateIndex();
+
+    if (immediate) {
+        flushLocalStorageSave();
+    } else {
+        if (_localSaveTimer) clearTimeout(_localSaveTimer);
+        _localSaveTimer = setTimeout(() => {
+            _localSaveTimer = null;
+            flushLocalStorageSave();
+        }, 250);
+    }
 
     // Also trigger Firebase save if we have a valid team and user
-    // "Fire and forget" pattern to avoid making this function async and breaking callers
     if (state.teamId &&
         state.teamId !== 'default-team' &&
         window.firebaseAuth?.currentUser) {
 
-        // Debounce slightly to avoid hammering Firestore on rapid edits
         if (window.saveTimeout) clearTimeout(window.saveTimeout);
         window.saveTimeout = setTimeout(() => {
             saveTeamDataToFirestore().catch(err => console.error('Auto-save failed:', err));
-        }, 500);
+        }, 600);
     }
 }
 
@@ -2268,6 +2035,7 @@ function loadFromLocalStorage() {
             state.docentTaken = parsed.docentTaken || [];
             state.currentUser = parsed.currentUser || { id: null, naam: '', rol: null, teamId: 'default-team' };
             state.teamId = parsed.teamId || 'default-team';
+            invalidateStateIndex();
         } catch (e) {
             console.error('Error loading state:', e);
         }
@@ -2275,34 +2043,37 @@ function loadFromLocalStorage() {
 }
 
 function showSaveIndicator() {
-    // Auto-save indicator - no longer tied to a button
-    console.log('Data opgeslagen');
+    // Auto-save indicator
 }
 
 // Update week info displays (read-only from team/schooljaar settings)
 async function updateWeekInfoDisplays() {
-    // Get schooljaarId from team
     const schooljaarId = state.schooljaarId || state.schooljaar || '';
     const basisweken = state.basisweken || { 1: 8, 2: 8, 3: 8, 4: 8 };
     const wekenPerPeriode = state.wekenPerPeriode || { 1: 10, 2: 10, 3: 10, 4: 10 };
 
-    // Build admin hover text
-    let adminHoverText = 'Beheerd door: ';
-    try {
-        const { collection, getDocs } = window.firebaseFunctions;
-        const db = window.firebaseDb;
-        const usersSnapshot = await getDocs(collection(db, 'users'));
-        const admins = [];
-        usersSnapshot.forEach(doc => {
-            const userData = doc.data();
-            if (userData.rol === 'admin') {
-                admins.push(userData.afkorting || userData.naam || 'Admin');
-            }
-        });
-        adminHoverText += admins.length > 0 ? admins.join(', ') : '(geen admin)';
-    } catch (e) {
-        adminHoverText += '(onbekend)';
+    // Build admin hover text (cached once per session to avoid repeated Firestore reads)
+    if (_cachedAdminHoverText === null) {
+        let adminHoverText = 'Beheerd door: ';
+        try {
+            const { collection, getDocs } = window.firebaseFunctions;
+            const db = window.firebaseDb;
+            const usersSnapshot = await getDocs(collection(db, 'users'));
+            const admins = [];
+            usersSnapshot.forEach(doc => {
+                const userData = doc.data();
+                if (userData.rol === 'admin') {
+                    admins.push(userData.afkorting || userData.naam || 'Admin');
+                }
+            });
+            adminHoverText += admins.length > 0 ? admins.join(', ') : '(geen admin)';
+            _cachedAdminHoverText = adminHoverText;
+        } catch (e) {
+            adminHoverText += '(onbekend)';
+            _cachedAdminHoverText = adminHoverText;
+        }
     }
+    const adminHoverText = _cachedAdminHoverText;
 
     // Lessenbeheer display
     const displaySchooljaar = document.getElementById('display-schooljaar');
@@ -2335,6 +2106,7 @@ async function updateWeekInfoDisplays() {
 
 // Render all UI components
 function renderAll() {
+    invalidateStateIndex();
     renderLeerjarenLijst();
     renderVakkenLijst();
     renderDocentenLijst();
@@ -2347,12 +2119,12 @@ function renderAll() {
     // Update week info displays (read-only from team settings)
     updateWeekInfoDisplays();
 
-    // Re-render any active views
+    // Re-render active views
+    if (typeof updateAllBrushBars === 'function') updateAllBrushBars();
     if (typeof renderKlassenView === 'function') renderKlassenView();
     if (typeof renderVerdelingView === 'function') renderVerdelingView();
     if (typeof renderDashboard === 'function') renderDashboard();
-
-    // Note: Default tab is set in HTML (docenten has 'active' class)
+    if (typeof renderUrenbonnetje === 'function') renderUrenbonnetje();
 }
 
 // ============================================
@@ -2582,60 +2354,27 @@ function resetAllData() {
 
     saveToLocalStorage();
     renderAll();
-    alert('Alle data is gewist. Je wordt nu gevraagd om opnieuw je rol te kiezen.');
-    showRoleSelectionModal();
+    alert('Alle data is gewist.');
 }
 
 // ============================================
 // ROLE MANAGEMENT
 // ============================================
 
-function showRoleSelectionModal() {
-    document.getElementById('role-selection-modal').style.display = 'flex';
-}
-
-function hideRoleSelectionModal() {
-    document.getElementById('role-selection-modal').style.display = 'none';
-}
-
-function setUserRole(role) {
-    state.currentUser.rol = role;
-    state.currentUser.id = generateId();
-    saveToLocalStorage();
-    hideRoleSelectionModal();
-    updateTabVisibility();
-
-    // Navigate to appropriate default view
-    if (role === 'teamlid') {
-        // Switch to Klassen view for teamleden
-        const klassenTab = document.querySelector('[data-view="klassen"]');
-        if (klassenTab) {
-            klassenTab.click();
-        }
-    }
-}
-
 function updateTabVisibility() {
     const role = state.currentUser.rol;
 
-    // Define which tabs each role can see
     // Admin: all tabs
     // Teamleider/Onderwijsplanner: all except Admin tab
-    // Teamlid: only Lessen, Taken, Dummy PvI's, Dashboard
-
     const allTabs = document.querySelectorAll('.nav-tab[data-view]');
-    const teamlidVisibleViews = ['klassen', 'taken', 'verdeling', 'dashboard', 'docenten'];
-    const leaderVisibleViews = ['curriculum', 'docenten', 'klassen', 'taken', 'verdeling', 'takenbeheer', 'dashboard'];
 
     allTabs.forEach(tab => {
         const view = tab.getAttribute('data-view');
 
         if (role === 'admin') {
-            // Admin sees all tabs - clear any inline style and class
             tab.classList.remove('role-hidden');
             tab.style.display = '';
-        } else if (role === 'teamleider' || role === 'onderwijsplanner') {
-            // Teamleider/onderwijsplanner: all except Admin tab
+        } else {
             if (view === 'admin') {
                 tab.classList.add('role-hidden');
                 tab.style.display = 'none';
@@ -2643,39 +2382,16 @@ function updateTabVisibility() {
                 tab.classList.remove('role-hidden');
                 tab.style.display = '';
             }
-        } else if (role === 'teamlid') {
-            // Teamlid only sees specific tabs
-            if (teamlidVisibleViews.includes(view)) {
-                tab.classList.remove('role-hidden');
-                tab.style.display = '';
-            } else {
-                tab.classList.add('role-hidden');
-                tab.style.display = 'none';
-            }
-        } else {
-            // Unknown role - show all (fallback)
-            tab.classList.remove('role-hidden');
-            tab.style.display = '';
         }
     });
 
-    // Check if current active view is visible, if not switch to appropriate tab
+    // For non-admin, switch away from Admin tab if active
     const activeView = document.querySelector('.view.active');
     const activeViewId = activeView?.id?.replace('view-', '');
-
-    // For teamlid, switch to Lessen if on restricted tab
-    if (role === 'teamlid' && activeViewId && !teamlidVisibleViews.includes(activeViewId)) {
-        const klassenTab = document.querySelector('[data-view="klassen"]');
-        if (klassenTab) {
-            klassenTab.click();
-        }
-    }
-
-    // For teamleider/onderwijsplanner, switch away from Admin tab
-    if ((role === 'teamleider' || role === 'onderwijsplanner') && activeViewId === 'admin') {
-        const curriculumTab = document.querySelector('[data-view="curriculum"]');
-        if (curriculumTab) {
-            curriculumTab.click();
+    if (role !== 'admin' && activeViewId === 'admin') {
+        const dashboardTab = document.querySelector('[data-view="dashboard"]');
+        if (dashboardTab) {
+            dashboardTab.click();
         }
     }
 
@@ -2684,23 +2400,6 @@ function updateTabVisibility() {
 
 function getCurrentUserRole() {
     return state.currentUser.rol;
-}
-
-function checkRoleOnLoad() {
-    // If no role is set, show the role selection modal
-    if (!state.currentUser.rol) {
-        showRoleSelectionModal();
-    } else {
-        updateTabVisibility();
-
-        // If teamlid, switch to first visible tab
-        if (state.currentUser.rol === 'teamlid') {
-            const klassenTab = document.querySelector('[data-view="klassen"]');
-            if (klassenTab && !klassenTab.classList.contains('role-hidden')) {
-                klassenTab.click();
-            }
-        }
-    }
 }
 
 // ============================================
@@ -2729,13 +2428,15 @@ function initNavigation() {
             } else if (viewId === 'klassen') {
                 renderKlassenView();
             } else if (viewId === 'taken') {
-                updateTakenDocentSelector();
                 renderTakenSelectie();
             } else if (viewId === 'admin') {
                 renderSavedStatesFirestore();
                 loadSchooljaren();
                 loadTeamsList();
                 loadUsersList();
+            }
+            if (typeof renderUrenbonnetje === 'function') {
+                renderUrenbonnetje();
             }
         });
     });
@@ -3132,12 +2833,12 @@ function initCurriculumForm() {
             splitsbaarValue.value = 'false';
             splitsbaarLabels[0].classList.remove('active');
             splitsbaarLabels[1].classList.add('active');
-            if (splitsbaarHint) splitsbaarHint.textContent = 'Docenten kunnen alleen alle eenheden tegelijk selecteren';
+            if (splitsbaarHint) splitsbaarHint.textContent = 'Wordt als geheel aan 1 teamlid gekoppeld';
         } else {
             splitsbaarValue.value = 'true';
             splitsbaarLabels[0].classList.add('active');
             splitsbaarLabels[1].classList.remove('active');
-            if (splitsbaarHint) splitsbaarHint.textContent = 'Docenten kunnen eenheden selecteren';
+            if (splitsbaarHint) splitsbaarHint.textContent = 'Kan over meerdere teamleden worden verdeeld';
         }
     }
 
@@ -4237,7 +3938,7 @@ function editVak(vakId) {
     // Update splitsbaar hint
     const splitsbaarHint = document.getElementById('edit-splitsbaar-hint');
     if (splitsbaarHint) {
-        splitsbaarHint.textContent = isSplitsbaar ? 'Docenten kunnen eenheden selecteren' : 'Docenten kunnen alleen alle eenheden tegelijk selecteren';
+        splitsbaarHint.textContent = isSplitsbaar ? 'Kan over meerdere teamleden worden verdeeld' : 'Wordt als geheel aan 1 teamlid gekoppeld';
     }
 
     // Show/hide containers based on type
@@ -4375,12 +4076,12 @@ function initEditVakForm() {
             splitsbaarValue.value = 'false';
             splitsbaarLabels[0].classList.remove('active');
             splitsbaarLabels[1].classList.add('active');
-            if (splitsbaarHint) splitsbaarHint.textContent = 'Docenten kunnen alleen alle eenheden tegelijk selecteren';
+            if (splitsbaarHint) splitsbaarHint.textContent = 'Wordt als geheel aan 1 teamlid gekoppeld';
         } else {
             splitsbaarValue.value = 'true';
             splitsbaarLabels[0].classList.add('active');
             splitsbaarLabels[1].classList.remove('active');
-            if (splitsbaarHint) splitsbaarHint.textContent = 'Docenten kunnen eenheden selecteren';
+            if (splitsbaarHint) splitsbaarHint.textContent = 'Kan over meerdere teamleden worden verdeeld';
         }
     }
 
@@ -4447,154 +4148,369 @@ function initEditVakForm() {
 
 
 // ============================================
-// DOCENTEN
+// DOCENTEN (TEAMLEDENBEHEER) + O(1) STATE INDEX
 // ============================================
 
+// Fast O(1) parser for blokjeId ("<vakId>-<klas>-<P1|OW1>-<num>")
+function parseBlokjeIdFast(blokjeId, vakById) {
+    if (!blokjeId) return null;
+    const lastDash = blokjeId.lastIndexOf('-');
+    if (lastDash <= 0) return null;
+    const unitNum = parseInt(blokjeId.slice(lastDash + 1), 10);
+    if (isNaN(unitNum)) return null;
+
+    const prevDash = blokjeId.lastIndexOf('-', lastDash - 1);
+    if (prevDash <= 0) return null;
+    const pToken = blokjeId.slice(prevDash + 1, lastDash);
+    const head = blokjeId.slice(0, prevDash); // "<vakId>-<klas>"
+
+    let vak = null;
+    let klas = '';
+    let pos = head.indexOf('-');
+    while (pos > 0) {
+        const candidateId = head.slice(0, pos);
+        const found = vakById.get(candidateId);
+        if (found) {
+            vak = found;
+            klas = head.slice(pos + 1);
+            break;
+        }
+        pos = head.indexOf('-', pos + 1);
+    }
+
+    if (!vak) return null;
+    return { vak, klas, pToken, unitNum };
+}
+
+// Single-pass cached index for O(1) lookups across Lessons, Dashboard, Popover & Urenbonnetje
+function getStateIndex() {
+    const bwKey = `${state.basisweken?.[1] || 8}-${state.basisweken?.[2] || 8}-${state.basisweken?.[3] || 8}-${state.basisweken?.[4] || 8}`;
+    if (_stateIndex &&
+        _stateIndex.toewijzingenRef === state.toewijzingen &&
+        _stateIndex.toewijzingenLen === state.toewijzingen.length &&
+        _stateIndex.docentenRef === state.docenten &&
+        _stateIndex.docentenLen === state.docenten.length &&
+        _stateIndex.vakkenRef === state.vakken &&
+        _stateIndex.vakkenLen === state.vakken.length &&
+        _stateIndex.takenRef === state.taken &&
+        _stateIndex.takenLen === state.taken.length &&
+        _stateIndex.docentTakenRef === state.docentTaken &&
+        _stateIndex.docentTakenLen === state.docentTaken.length &&
+        _stateIndex.basiswekenKey === bwKey) {
+        return _stateIndex;
+    }
+
+    const BESCHIKBAAR_PER_FTE = 1600;
+    const vakById = new Map();
+    for (let i = 0; i < state.vakken.length; i++) {
+        const v = state.vakken[i];
+        vakById.set(v.id, v);
+    }
+
+    const docentById = new Map();
+    const docentStatsById = new Map();
+    for (let i = 0; i < state.docenten.length; i++) {
+        const d = state.docenten[i];
+        docentById.set(d.id, d);
+        const brutoFTE = d.aanstellingBruto ?? d.aanstelling ?? 1.0;
+        const inhouding = d.inhouding ?? 0;
+        const nettoFTE = Math.max(0, brutoFTE - inhouding);
+        const beschikbareUren = nettoFTE * BESCHIKBAAR_PER_FTE;
+        const onderwijsBeschikbaar = beschikbareUren * 0.75;
+        const takenBeschikbaar = beschikbareUren * 0.25;
+        docentStatsById.set(d.id, {
+            brutoFTE,
+            inhouding,
+            nettoFTE,
+            beschikbareUren,
+            onderwijsBeschikbaar,
+            takenBeschikbaar,
+            onderwijsGeselecteerd: 0,
+            takenGeselecteerd: 0,
+            onderwijsVerschil: onderwijsBeschikbaar,
+            takenVerschil: takenBeschikbaar,
+            totaalVerschil: beschikbareUren,
+            basisKlokuren: { 1: 0, 2: 0, 3: 0, 4: 0 },
+            owKlokuren: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0 },
+            perKlas: {}
+        });
+    }
+
+    // Single pass over toewijzingen: build blokje map AND accumulate all teacher hours + weekly breakdown!
+    const toewijzingByBlokjeId = new Map();
+    for (let i = 0; i < state.toewijzingen.length; i++) {
+        const t = state.toewijzingen[i];
+        if (!t || !t.blokjeId) continue;
+        toewijzingByBlokjeId.set(t.blokjeId, t);
+
+        const stats = docentStatsById.get(t.docentId);
+        if (!stats) continue;
+
+        const parsed = parseBlokjeIdFast(t.blokjeId, vakById);
+        if (!parsed) continue;
+        const { vak, klas, pToken, unitNum } = parsed;
+        if (vak.klassen && klas && !vak.klassen.includes(klas)) continue;
+
+        const factor = (vak.opslagfactor !== undefined) ? vak.opslagfactor : 40;
+        const pStr = (t.periode || pToken || '').toString();
+
+        if (pToken.startsWith('OW') || pStr.startsWith('OW')) {
+            const owNum = parseInt((pToken.startsWith('OW') ? pToken : pStr).substring(2), 10);
+            const maxUnits = vak.ontwikkelweken?.[owNum] || 0;
+            if (!isNaN(owNum) && unitNum >= 1 && unitNum <= maxUnits) {
+                stats.onderwijsGeselecteerd += 0.5 * (1 + factor / 100);
+                stats.owKlokuren[owNum] = (stats.owKlokuren[owNum] || 0) + 0.5;
+                if (klas) {
+                    if (!stats.perKlas[klas]) {
+                        stats.perKlas[klas] = { P1: 0, P2: 0, P3: 0, P4: 0, owTotaal: 0, ow: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0 } };
+                    }
+                    stats.perKlas[klas].ow[owNum] += 0.5;
+                    stats.perKlas[klas].owTotaal += 0.5;
+                }
+            }
+        } else {
+            const pNum = parseInt((pToken.startsWith('P') ? pToken : pStr).replace('P', ''), 10);
+            const maxUnits = vak.periodes?.[pNum] || 0;
+            if (!isNaN(pNum) && pNum >= 1 && pNum <= 4 && unitNum >= 1 && unitNum <= maxUnits) {
+                const basiswekenAantal = state.basisweken[pNum] || 8;
+                stats.onderwijsGeselecteerd += 0.5 * basiswekenAantal * (1 + factor / 100);
+                stats.basisKlokuren[pNum] = (stats.basisKlokuren[pNum] || 0) + 0.5;
+                if (klas) {
+                    if (!stats.perKlas[klas]) {
+                        stats.perKlas[klas] = { P1: 0, P2: 0, P3: 0, P4: 0, owTotaal: 0, ow: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0 } };
+                    }
+                    stats.perKlas[klas][`P${pNum}`] += 0.5;
+                }
+            }
+        }
+    }
+
+    // Build fast docentTaken lookup set & accumulate taken hours
+    const docentTakenSet = new Set();
+    for (let i = 0; i < state.docentTaken.length; i++) {
+        const dt = state.docentTaken[i];
+        docentTakenSet.add(`${dt.docentId}|${dt.taakId}`);
+    }
+
+    for (let ti = 0; ti < state.taken.length; ti++) {
+        const taak = state.taken[ti];
+        const baseUren = Object.values(taak.urenPerPeriode || {}).reduce((a, b) => a + b, 0);
+        for (let di = 0; di < state.docenten.length; di++) {
+            const d = state.docenten[di];
+            if (taak.voorIedereen || docentTakenSet.has(`${d.id}|${taak.id}`)) {
+                const stats = docentStatsById.get(d.id);
+                if (stats) {
+                    stats.takenGeselecteerd += taak.naarRato ? (baseUren * stats.nettoFTE) : baseUren;
+                }
+            }
+        }
+    }
+
+    // Finalize balances
+    docentStatsById.forEach(stats => {
+        stats.onderwijsVerschil = stats.onderwijsBeschikbaar - stats.onderwijsGeselecteerd;
+        stats.takenVerschil = stats.takenBeschikbaar - stats.takenGeselecteerd;
+        stats.totaalVerschil = stats.onderwijsVerschil + stats.takenVerschil;
+    });
+
+    _stateIndex = {
+        toewijzingenRef: state.toewijzingen,
+        toewijzingenLen: state.toewijzingen.length,
+        docentenRef: state.docenten,
+        docentenLen: state.docenten.length,
+        vakkenRef: state.vakken,
+        vakkenLen: state.vakken.length,
+        takenRef: state.taken,
+        takenLen: state.taken.length,
+        docentTakenRef: state.docentTaken,
+        docentTakenLen: state.docentTaken.length,
+        basiswekenKey: bwKey,
+        vakById,
+        docentById,
+        toewijzingByBlokjeId,
+        docentTakenSet,
+        docentStatsById
+    };
+    return _stateIndex;
+}
+
+// Shared helper: calculate available, assigned, and remaining hours for a docent (O(1) via state index)
+function calculateDocentHours(docent) {
+    if (!docent) {
+        return {
+            brutoFTE: 0, inhouding: 0, nettoFTE: 0, beschikbareUren: 0,
+            onderwijsBeschikbaar: 0, takenBeschikbaar: 0,
+            onderwijsGeselecteerd: 0, takenGeselecteerd: 0,
+            onderwijsVerschil: 0, takenVerschil: 0, totaalVerschil: 0,
+            basisKlokuren: { 1: 0, 2: 0, 3: 0, 4: 0 },
+            owKlokuren: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0 },
+            perKlas: {}
+        };
+    }
+    const idx = getStateIndex();
+    const cached = idx.docentStatsById.get(docent.id);
+    if (cached) return cached;
+
+    // Fallback if docent is not in state.docenten
+    const BESCHIKBAAR_PER_FTE = 1600;
+    const brutoFTE = docent.aanstellingBruto ?? docent.aanstelling ?? 1.0;
+    const inhouding = docent.inhouding ?? 0;
+    const nettoFTE = Math.max(0, brutoFTE - inhouding);
+    const beschikbareUren = nettoFTE * BESCHIKBAAR_PER_FTE;
+    return {
+        brutoFTE, inhouding, nettoFTE, beschikbareUren,
+        onderwijsBeschikbaar: beschikbareUren * 0.75,
+        takenBeschikbaar: beschikbareUren * 0.25,
+        onderwijsGeselecteerd: 0, takenGeselecteerd: 0,
+        onderwijsVerschil: beschikbareUren * 0.75,
+        takenVerschil: beschikbareUren * 0.25,
+        totaalVerschil: beschikbareUren,
+        basisKlokuren: { 1: 0, 2: 0, 3: 0, 4: 0 },
+        owKlokuren: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0 },
+        perKlas: {}
+    };
+}
+
 function initDocentenForm() {
-    // Form removed - user management now centralized in Admin Panel
+    const form = document.getElementById('form-docent');
+    if (!form) return;
+
+    form.addEventListener('submit', (e) => {
+        e.preventDefault();
+
+        const naamInput = document.getElementById('docent-naam');
+        const typeInput = document.getElementById('docent-type');
+        const aanstellingInput = document.getElementById('docent-aanstelling');
+        const inhoudingInput = document.getElementById('docent-inhouding');
+
+        const naam = naamInput.value.trim();
+        const docenttype = typeInput ? typeInput.value.trim() : '';
+        const aanstellingBruto = parseFloat(aanstellingInput.value);
+        const inhouding = parseFloat(inhoudingInput.value) || 0;
+
+        if (!naam) {
+            alert('Vul een naam (afkorting) in.');
+            return;
+        }
+
+        const duplicate = state.docenten.some(d => (d.naam || '').toLowerCase() === naam.toLowerCase());
+        if (duplicate) {
+            alert(`Teamlid "${naam}" bestaat al in dit team.`);
+            return;
+        }
+
+        const bruto = isNaN(aanstellingBruto) ? 1.0 : aanstellingBruto;
+        addDocent(naam, bruto, inhouding, docenttype);
+
+        form.reset();
+        aanstellingInput.value = '1.0';
+        inhoudingInput.value = '0';
+        naamInput.focus();
+    });
 }
 
-function addDocent(naam, aanstellingBruto = 1.0, inhouding = 0) {
-    // Legacy function - create user via Admin panel instead
-    console.warn('Use Admin Panel to create new users/docenten');
+function addDocent(naam, aanstellingBruto = 1.0, inhouding = 0, docenttype = '') {
+    const docent = normalizeDocent({
+        id: generateId(),
+        naam: naam,
+        afkorting: naam,
+        aanstellingBruto: aanstellingBruto,
+        inhouding: inhouding,
+        docenttype: docenttype,
+        kleur: getRandomColor()
+    });
+
+    state.docenten.push(docent);
+
+    // Automatically link any "voor iedereen" tasks to the new teamlid
+    state.taken.forEach(taak => {
+        if (taak.voorIedereen) {
+            state.docentTaken.push({
+                docentId: docent.id,
+                taakId: taak.id,
+                periodes: { ...(taak.urenPerPeriode || { 1: 0, 2: 0, 3: 0, 4: 0 }) }
+            });
+        }
+    });
+
+    saveToLocalStorage();
+    renderAll();
 }
 
-// Update the "Beheerd door" text with admin names
-async function updateAdminManagedBy() {
-    const container = document.getElementById('admin-managed-by');
+function renderDocentenLijst() {
+    const container = document.getElementById('docenten-lijst');
     if (!container) return;
 
-    try {
-        const { collection, getDocs } = window.firebaseFunctions;
-        const db = window.firebaseDb;
-
-        const usersSnapshot = await getDocs(collection(db, 'users'));
-        const admins = [];
-
-        usersSnapshot.forEach(doc => {
-            const userData = doc.data();
-            if (userData.rol === 'admin') {
-                admins.push(userData.afkorting || userData.naam || 'Admin');
-            }
-        });
-
-        if (admins.length > 0) {
-            container.textContent = `Leden worden beheerd door: ${admins.join(', ')}`;
-        } else {
-            container.textContent = '';
-        }
-    } catch (error) {
-        console.error('Error loading admin names:', error);
-        container.textContent = '';
-    }
-}
-
-async function renderDocentenLijst() {
-    const container = document.getElementById('docenten-lijst');
-
-    // Don't try to fetch if not authenticated
-    if (!currentAuthUser) {
-        return;
-    }
-
-    // Fetch admins for managed-by tooltip
-    let adminNames = '';
-    try {
-        const { collection, getDocs } = window.firebaseFunctions;
-        const db = window.firebaseDb;
-        const usersSnapshot = await getDocs(collection(db, 'users'));
-        const admins = [];
-        usersSnapshot.forEach(doc => {
-            const userData = doc.data();
-            if (userData.rol === 'admin') {
-                admins.push(userData.afkorting || userData.naam || 'Admin');
-            }
-        });
-        if (admins.length > 0) {
-            adminNames = `Leden worden beheerd door: ${admins.join(', ')}`;
-        }
-    } catch (e) {
-        console.error('Error fetching admins for tooltip:', e);
+    const countBadge = document.getElementById('docenten-count-badge');
+    if (countBadge) {
+        const n = state.docenten.length;
+        const totaalNettoFTE = state.docenten.reduce((sum, d) => {
+            const bruto = d.aanstellingBruto ?? d.aanstelling ?? 1.0;
+            const inh = d.inhouding ?? 0;
+            return sum + Math.max(0, bruto - inh);
+        }, 0);
+        countBadge.textContent = n > 0 ? `${n} teamleden • ${totaalNettoFTE.toFixed(2)} netto FTE` : '';
     }
 
     if (!state.docenten || state.docenten.length === 0) {
-        container.innerHTML = '<p class="empty-state">Nog geen teamleden toegevoegd.</p>';
+        container.innerHTML = '<p class="empty-state">Nog geen teamleden toegevoegd. Voeg links je eerste teamlid toe.</p>';
         return;
     }
 
-    // Constants for FTE calculation
-    const BESCHIKBAAR_PER_FTE = 1600; // 1659 - 59 uur deskundigheidsbevordering
-
-    // Sort docenten by naam, but put current user first
-    const currentDocentId = getCurrentUserDocentId();
-    const sortedDocenten = [...state.docenten].sort((a, b) => {
-        if (a.id === currentDocentId) return -1;
-        if (b.id === currentDocentId) return 1;
-
-        // Sort by name/abbreviation starting from the second letter (index 1)
-        // User refers to "fwals" as the name to sort on, which is usually in .naam property
-        const nameA = (a.naam || a.afkorting || '').slice(1).toLowerCase();
-        const nameB = (b.naam || b.afkorting || '').slice(1).toLowerCase();
-
-        return nameA.localeCompare(nameB);
-    });
+    const sortedDocenten = sortDocenten(state.docenten);
 
     container.innerHTML = sortedDocenten.map(docent => {
-        // Get FTE values with defaults for backward compatibility
-        const brutoFTE = docent.aanstellingBruto ?? docent.aanstelling ?? 1.0;
-        const inhouding = docent.inhouding ?? 0;
-
-        // Calculations
-        // Note: aanstelling calculated in syncUsersToDocentenState is already Netto
-        // But for safety recap:
-        const nettoFTE = Math.max(0, brutoFTE - inhouding);
-        const beschikbareUren = nettoFTE * BESCHIKBAAR_PER_FTE;
-        const onderwijsUren = beschikbareUren * 0.75;
-        const takenUren = beschikbareUren * 0.25;
-
-        // Display name handling
+        const hrs = calculateDocentHours(docent);
         const displayName = escapeHtml(docent.naam || docent.afkorting || 'Onbekend');
-        const afkorting = displayName.substring(0, 3).toLowerCase();
+        const afkorting = (docent.naam || docent.afkorting || '').substring(0, 3).toLowerCase();
+        const typeHtml = docent.docenttype
+            ? `<span class="docent-type-pill">${escapeHtml(docent.docenttype)}</span>`
+            : '';
 
-
-        const isCurrentUser = docent.id === currentDocentId;
-        const cardClass = isCurrentUser ? 'docent-card active-user-card' : 'docent-card';
+        const ondCls = hrs.onderwijsVerschil >= 0 ? 'saldo-pos' : 'saldo-neg';
+        const ondSign = hrs.onderwijsVerschil >= 0 ? '+' : '';
+        const taakCls = hrs.takenVerschil >= 0 ? 'saldo-pos' : 'saldo-neg';
+        const taakSign = hrs.takenVerschil >= 0 ? '+' : '';
 
         return `
-            <div class="${cardClass}" title="${escapeHtml(adminNames)}">
+            <div class="docent-card">
                 <div class="docent-header">
                     <div class="docent-naam-container">
-                        <span class="docent-afkorting-label">${afkorting}</span>
+                        <span class="docent-afkorting-label">${escapeHtml(afkorting)}</span>
                         <div class="docent-naam-groot">${displayName}</div>
+                        ${typeHtml}
                     </div>
-                    <!-- Actions removed: manage via Admin -->
+                    <div class="docent-actions">
+                        <button class="docent-edit" onclick="editDocent('${docent.id}')" title="Bewerken">✏️</button>
+                        <button class="docent-delete" onclick="deleteDocent('${docent.id}')" title="Verwijderen">🗑️</button>
+                    </div>
                 </div>
                 <div class="docent-fte-grid">
                     <div class="fte-item">
                         <span class="fte-label">Bruto FTE</span>
-                        <span class="fte-value">${brutoFTE.toFixed(2)}</span>
+                        <span class="fte-value">${hrs.brutoFTE.toFixed(2)}</span>
                     </div>
                     <div class="fte-item">
                         <span class="fte-label">Inhouding</span>
-                        <span class="fte-value">${inhouding.toFixed(2)}</span>
+                        <span class="fte-value">${hrs.inhouding.toFixed(2)}</span>
                     </div>
                     <div class="fte-item highlight">
                         <span class="fte-label">Netto FTE</span>
-                        <span class="fte-value">${nettoFTE.toFixed(2)}</span>
+                        <span class="fte-value">${hrs.nettoFTE.toFixed(2)}</span>
                     </div>
                     <div class="fte-item highlight">
                         <span class="fte-label">Beschikbaar</span>
-                        <span class="fte-value">${beschikbareUren.toFixed(0)}u</span>
+                        <span class="fte-value">${hrs.beschikbareUren.toFixed(0)}u</span>
                     </div>
                 </div>
                 <div class="docent-verdeling">
-                    <div class="verdeling-item onderwijs">
-                        <span class="verdeling-label">75% 🎓</span>
-                        <span class="verdeling-value">${onderwijsUren.toFixed(0)}u</span>
+                    <div class="verdeling-item onderwijs" title="Toegewezen: ${hrs.onderwijsGeselecteerd.toFixed(1)}u van ${hrs.onderwijsBeschikbaar.toFixed(0)}u">
+                        <span class="verdeling-label">75% 🎓 (${hrs.onderwijsBeschikbaar.toFixed(0)}u)</span>
+                        <span class="verdeling-value ${ondCls}">${ondSign}${hrs.onderwijsVerschil.toFixed(0)}u</span>
                     </div>
-                    <div class="verdeling-item taken">
-                        <span class="verdeling-label">25% ✅</span>
-                        <span class="verdeling-value">${takenUren.toFixed(0)}u</span>
+                    <div class="verdeling-item taken" title="Toegewezen: ${hrs.takenGeselecteerd.toFixed(1)}u van ${hrs.takenBeschikbaar.toFixed(0)}u">
+                        <span class="verdeling-label">25% ✅ (${hrs.takenBeschikbaar.toFixed(0)}u)</span>
+                        <span class="verdeling-value ${taakCls}">${taakSign}${hrs.takenVerschil.toFixed(0)}u</span>
                     </div>
                 </div>
             </div>
@@ -4603,51 +4519,53 @@ async function renderDocentenLijst() {
 }
 
 function deleteDocent(docentId) {
-    if (!confirm('Weet je zeker dat je dit teamlid wilt verwijderen? Alle toewijzingen worden ook verwijderd.')) {
+    const docent = state.docenten.find(d => d.id === docentId);
+    if (!docent) return;
+
+    const lessonCount = state.toewijzingen.filter(t => t.docentId === docentId).length;
+    const taskCount = state.docentTaken.filter(dt => dt.docentId === docentId).length;
+    const extraMsg = (lessonCount > 0 || taskCount > 0)
+        ? `\n\nLet op: ${lessonCount} leseenheden en ${taskCount} taak-koppelingen van "${docent.naam}" worden ook vrijgegeven.`
+        : '';
+
+    if (!confirm(`Weet je zeker dat je teamlid "${docent.naam}" wilt verwijderen?${extraMsg}`)) {
         return;
     }
+
     state.docenten = state.docenten.filter(d => d.id !== docentId);
     state.toewijzingen = state.toewijzingen.filter(t => t.docentId !== docentId);
+    state.docentTaken = state.docentTaken.filter(dt => dt.docentId !== docentId);
+    if (state.geselecteerdeDocent === docentId) state.geselecteerdeDocent = null;
+
     saveToLocalStorage();
-    renderDocentenLijst();
-    updateDocentSelector();
+    renderAll();
 }
 
 function updateDocentSelector() {
     const selector = document.getElementById('select-docent');
     if (!selector) return;
 
-    const sortedDocenten = [...state.docenten].sort((a, b) => (a.naam || '').localeCompare(b.naam || ''));
+    const sortedDocenten = sortDocenten(state.docenten);
 
-    // Get current user's docent ID
-    const currentDocentId = getCurrentUserDocentId();
+    if (sortedDocenten.length === 0) {
+        selector.innerHTML = '<option value="">-- Geen teamleden --</option>';
+        state.geselecteerdeDocent = null;
+        return;
+    }
 
-    // Build options without placeholder
     selector.innerHTML = sortedDocenten.map(d =>
         `<option value="${d.id}">${escapeHtml(d.naam)}</option>`
     ).join('');
 
-    // Priority: current user FIRST (if no selection yet), then preserve existing selection
     let selectedId = null;
-
-    if (!state.geselecteerdeDocent && currentDocentId) {
-        // No selection yet: auto-select current user
-        selectedId = currentDocentId;
-    } else if (state.geselecteerdeDocent && sortedDocenten.some(d => d.id === state.geselecteerdeDocent)) {
-        // Keep existing valid selection
+    if (state.geselecteerdeDocent && sortedDocenten.some(d => d.id === state.geselecteerdeDocent)) {
         selectedId = state.geselecteerdeDocent;
-    } else if (currentDocentId) {
-        // Fallback to current user
-        selectedId = currentDocentId;
-    } else if (sortedDocenten.length > 0) {
-        // Last resort: first in list
+    } else {
         selectedId = sortedDocenten[0].id;
     }
 
-    if (selectedId) {
-        selector.value = selectedId;
-        state.geselecteerdeDocent = selectedId;
-    }
+    selector.value = selectedId;
+    state.geselecteerdeDocent = selectedId;
 }
 
 // Edit Docent Functions
@@ -4656,7 +4574,9 @@ function editDocent(docentId) {
     if (!docent) return;
 
     document.getElementById('edit-docent-id').value = docent.id;
-    document.getElementById('edit-docent-naam').value = docent.naam;
+    document.getElementById('edit-docent-naam').value = docent.naam || '';
+    const typeEl = document.getElementById('edit-docent-type');
+    if (typeEl) typeEl.value = docent.docenttype || '';
     document.getElementById('edit-docent-aanstelling').value = docent.aanstellingBruto ?? 1.0;
     document.getElementById('edit-docent-inhouding').value = docent.inhouding ?? 0;
 
@@ -4672,13 +4592,31 @@ function saveEditDocent() {
     const docent = state.docenten.find(d => d.id === docentId);
     if (!docent) return;
 
-    docent.naam = document.getElementById('edit-docent-naam').value.trim();
-    docent.aanstellingBruto = parseFloat(document.getElementById('edit-docent-aanstelling').value) || 1.0;
-    docent.inhouding = parseFloat(document.getElementById('edit-docent-inhouding').value) || 0;
+    const nieuweNaam = document.getElementById('edit-docent-naam').value.trim();
+    if (!nieuweNaam) {
+        alert('Naam (afkorting) mag niet leeg zijn.');
+        return;
+    }
+
+    const duplicate = state.docenten.some(d => d.id !== docentId && (d.naam || '').toLowerCase() === nieuweNaam.toLowerCase());
+    if (duplicate) {
+        alert(`Teamlid "${nieuweNaam}" bestaat al.`);
+        return;
+    }
+
+    const brutoVal = parseFloat(document.getElementById('edit-docent-aanstelling').value);
+    const inhVal = parseFloat(document.getElementById('edit-docent-inhouding').value) || 0;
+    const typeEl = document.getElementById('edit-docent-type');
+
+    docent.naam = nieuweNaam;
+    docent.afkorting = nieuweNaam;
+    docent.docenttype = typeEl ? typeEl.value.trim() : (docent.docenttype || '');
+    docent.aanstellingBruto = isNaN(brutoVal) ? 1.0 : brutoVal;
+    docent.inhouding = inhVal;
+    docent.aanstelling = Math.max(0, docent.aanstellingBruto - docent.inhouding);
 
     saveToLocalStorage();
-    renderDocentenLijst();
-    updateDocentSelector();
+    renderAll();
 }
 
 // ============================================
@@ -4760,86 +4698,2396 @@ function getBlokjesForDocent(docentId) {
 }
 
 // ============================================
-// KLASSEN VIEW
+// QUICK-ASSIGN ENGINE (POPOVER + BRUSH MODE)
+// ============================================
+
+const quickAssignState = {
+    isOpen: false,
+    type: null, // 'lesson' | 'task'
+    // Lesson context
+    vakId: null,
+    klas: null,
+    periodeKey: null,
+    mode: 'single', // 'single' | 'split'
+    slots: [], // [{ docentId: string|null, count: number }]
+    activeSlotIndex: 0,
+    applyToEmptyPeriods: false,
+    // Task context
+    taakId: null,
+    // Shared popover UI state
+    searchQuery: '',
+    highlightedIndex: 0,
+    anchorEl: null,
+    // Brush mode state (shared between Lessen & Dashboard)
+    brushDocentId: null,
+    recentDocentIds: []
+};
+
+let toastTimeout = null;
+function showToast(message, options = {}) {
+    const el = document.getElementById('app-toast');
+    if (!el) return;
+    const undoable = !!options.undoable && assignmentUndoStack.length > 0;
+    if (undoable) {
+        el.innerHTML = `
+            <span class="toast-msg">${escapeHtml(message)}</span>
+            <button type="button" class="toast-undo-btn" onclick="undoLastAssignment()" title="Ongedaan maken (Ctrl+Z)">↩️ Ongedaan maken</button>
+        `;
+        el.classList.add('has-action');
+    } else {
+        el.textContent = message;
+        el.classList.remove('has-action');
+    }
+    el.classList.add('visible');
+    if (toastTimeout) clearTimeout(toastTimeout);
+    toastTimeout = setTimeout(() => {
+        el.classList.remove('visible');
+    }, undoable ? 4600 : 2400);
+}
+
+// ---- UNDO STACK (Ctrl+Z & toast button) ----
+const MAX_UNDO_STACK = 25;
+let assignmentUndoStack = [];
+
+function captureUndoSnapshot() {
+    return {
+        toewijzingen: state.toewijzingen.map(t => ({ ...t })),
+        docentTaken: state.docentTaken.map(dt => ({ ...dt }))
+    };
+}
+
+function pushUndoSnapshot(label, preCaptured = null) {
+    const snap = preCaptured || captureUndoSnapshot();
+    assignmentUndoStack.push({
+        label: label || 'Wijziging',
+        toewijzingen: snap.toewijzingen,
+        docentTaken: snap.docentTaken
+    });
+    if (assignmentUndoStack.length > MAX_UNDO_STACK) {
+        assignmentUndoStack.shift();
+    }
+}
+
+function undoLastAssignment() {
+    if (assignmentUndoStack.length === 0) return false;
+    const entry = assignmentUndoStack.pop();
+    state.toewijzingen = entry.toewijzingen.map(t => ({ ...t }));
+    state.docentTaken = entry.docentTaken.map(dt => ({ ...dt }));
+    invalidateStateIndex();
+    closeQuickAssignPopover();
+    refreshAfterQuickAssign();
+    showToast(`↩️ Ongedaan gemaakt: ${entry.label}`);
+    return true;
+}
+window.undoLastAssignment = undoLastAssignment;
+
+function recordRecentDocent(docentId) {
+    if (!docentId) return;
+    quickAssignState.recentDocentIds = [
+        docentId,
+        ...quickAssignState.recentDocentIds.filter(id => id !== docentId)
+    ].slice(0, 5);
+}
+
+function getVakUnitCount(vak, periodeKey) {
+    if (!vak || !periodeKey) return 0;
+    if (periodeKey.startsWith('OW')) {
+        const owNum = parseInt(periodeKey.substring(2), 10);
+        return vak.ontwikkelweken ? (vak.ontwikkelweken[owNum] || 0) : 0;
+    }
+    const pNum = parseInt(periodeKey.replace('P', ''), 10);
+    return vak.periodes ? (vak.periodes[pNum] || 0) : 0;
+}
+
+function getLessonAssignments(vakId, klas, periodeKey) {
+    const idx = getStateIndex();
+    const vak = idx.vakById.get(vakId);
+    const total = getVakUnitCount(vak, periodeKey);
+    const units = [];
+    const byDocentMap = new Map();
+    let assignedCount = 0;
+
+    for (let num = 1; num <= total; num++) {
+        const blokjeId = `${vakId}-${klas}-${periodeKey}-${num}`;
+        const toewijzing = idx.toewijzingByBlokjeId.get(blokjeId);
+        const docentId = toewijzing ? toewijzing.docentId : null;
+        units.push({ num, blokjeId, docentId });
+        if (docentId) {
+            assignedCount++;
+            if (!byDocentMap.has(docentId)) {
+                byDocentMap.set(docentId, {
+                    docentId,
+                    count: 0,
+                    docent: idx.docentById.get(docentId) || null
+                });
+            }
+            byDocentMap.get(docentId).count++;
+        }
+    }
+
+    const byDocent = Array.from(byDocentMap.values());
+    const openCount = Math.max(0, total - assignedCount);
+    const status = assignedCount === 0 ? 'empty' : (openCount === 0 ? 'complete' : 'partial');
+
+    return { total, assignedCount, openCount, units, byDocent, status };
+}
+
+function applyLessonDistribution(vakId, klas, periodeKey, distribution) {
+    const vak = getStateIndex().vakById.get(vakId) || state.vakken.find(v => v.id === vakId);
+    const total = getVakUnitCount(vak, periodeKey);
+    if (!vak || total <= 0) return;
+
+    const prefix = `${vakId}-${klas}-${periodeKey}-`;
+    // Remove all existing assignments for this exact lesson slot
+    state.toewijzingen = state.toewijzingen.filter(t => !t.blokjeId.startsWith(prefix));
+
+    // Re-assign sequentially from unit 1..total
+    let unitNum = 1;
+    let lastDocentId = null;
+    (distribution || []).forEach(slot => {
+        if (!slot.docentId || !slot.count || slot.count <= 0) return;
+        const n = Math.min(slot.count, total - unitNum + 1);
+        for (let i = 0; i < n; i++) {
+            state.toewijzingen.push({
+                blokjeId: `${prefix}${unitNum}`,
+                docentId: slot.docentId,
+                periode: periodeKey
+            });
+            unitNum++;
+        }
+        recordRecentDocent(slot.docentId);
+        lastDocentId = slot.docentId;
+    });
+    invalidateStateIndex();
+    if (lastDocentId && typeof autoFocusUrenbonnetje === 'function') {
+        autoFocusUrenbonnetje(lastDocentId, periodeKey);
+    }
+}
+
+function copyLessonDistributionAcrossPeriods(vakId, klas, sourcePeriodeKey, overwrite = false) {
+    if (!sourcePeriodeKey.startsWith('P')) return 0;
+    const vak = state.vakken.find(v => v.id === vakId);
+    if (!vak || !vak.periodes) return 0;
+
+    const source = getLessonAssignments(vakId, klas, sourcePeriodeKey);
+    if (source.assignedCount === 0) return 0;
+
+    const sourceDist = source.byDocent.map(d => ({ docentId: d.docentId, count: d.count }));
+    const isSingleFullDocent = source.byDocent.length === 1 && source.openCount === 0;
+    const copiedPeriods = [];
+
+    [1, 2, 3, 4].forEach(p => {
+        const targetKey = `P${p}`;
+        if (targetKey === sourcePeriodeKey) return;
+        const targetTotal = vak.periodes[p] || 0;
+        if (targetTotal <= 0) return;
+
+        const targetInfo = getLessonAssignments(vakId, klas, targetKey);
+        if (!overwrite && targetInfo.assignedCount > 0) return;
+
+        if (targetTotal === source.total) {
+            applyLessonDistribution(vakId, klas, targetKey, sourceDist);
+            copiedPeriods.push(targetKey);
+        } else if (isSingleFullDocent) {
+            applyLessonDistribution(vakId, klas, targetKey, [{ docentId: sourceDist[0].docentId, count: targetTotal }]);
+            copiedPeriods.push(targetKey);
+        } else {
+            // Proportional clamp when unit count differs in another period
+            let remaining = targetTotal;
+            const scaled = [];
+            sourceDist.forEach((s, idx) => {
+                if (remaining <= 0) return;
+                const c = idx === sourceDist.length - 1 ? Math.min(s.count, remaining) : Math.min(s.count, remaining);
+                if (c > 0) {
+                    scaled.push({ docentId: s.docentId, count: c });
+                    remaining -= c;
+                }
+            });
+            if (scaled.length > 0) {
+                applyLessonDistribution(vakId, klas, targetKey, scaled);
+                copiedPeriods.push(targetKey);
+            }
+        }
+    });
+
+    return copiedPeriods;
+}
+
+function getDocentHoursMap() {
+    const idx = getStateIndex();
+    const map = {};
+    idx.docentStatsById.forEach((stats, id) => {
+        map[id] = stats;
+    });
+    return map;
+}
+
+function generateSplitPresets(total) {
+    if (total <= 1) return [];
+    const presets = [];
+    if (total === 2) {
+        presets.push([1, 1]);
+    } else if (total === 3) {
+        presets.push([2, 1], [1, 1, 1]);
+    } else if (total === 4) {
+        presets.push([2, 2], [3, 1]);
+    } else if (total === 5) {
+        presets.push([3, 2], [4, 1]);
+    } else if (total === 6) {
+        presets.push([3, 3], [4, 2], [2, 2, 2]);
+    } else if (total === 7) {
+        presets.push([4, 3], [5, 2]);
+    } else if (total === 8) {
+        presets.push([4, 4], [6, 2], [4, 2, 2]);
+    } else {
+        const half1 = Math.ceil(total / 2);
+        const half2 = total - half1;
+        presets.push([half1, half2]);
+        const t1 = Math.ceil(total / 3);
+        const t2 = Math.floor((total - t1) / 2);
+        const t3 = total - t1 - t2;
+        if (t3 > 0) presets.push([t1, t2, t3]);
+    }
+    return presets;
+}
+
+function calcLessonImpactHours(vak, periodeKey, unitCount) {
+    if (!vak || unitCount <= 0) return 0;
+    const factor = (vak.opslagfactor !== undefined) ? vak.opslagfactor : 40;
+    if (periodeKey.startsWith('OW')) {
+        return unitCount * 0.5 * (1 + factor / 100);
+    }
+    const pNum = parseInt(periodeKey.replace('P', ''), 10);
+    const weken = state.basisweken[pNum] || 8;
+    return unitCount * 0.5 * weken * (1 + factor / 100);
+}
+
+// Fast surgical DOM patcher for Lessen tab (avoids full grid teardown on single clicks)
+function patchKlassenViewLessons(changedLessons, forceInPlace = false) {
+    if (!changedLessons || changedLessons.length === 0 || (klassenState.onlyOpen && !forceInPlace)) return false;
+    const container = document.getElementById('klassen-curriculum-grid');
+    if (!container) return false;
+
+    const idx = getStateIndex();
+    let patchedAny = false;
+    const touchedKlassen = new Set();
+
+    changedLessons.forEach(({ vakId, klas, periodeKey }) => {
+        const vak = idx.vakById.get(vakId);
+        if (!vak) return;
+        const escKlas = klas.replace(/"/g, '\\"');
+        const card = container.querySelector(`.klas-les-card[data-vak-id="${vakId}"][data-klas="${escKlas}"][data-periode="${periodeKey}"]`);
+        if (card) {
+            const temp = document.createElement('div');
+            temp.innerHTML = renderKlasLesCard(vak, periodeKey, klas).trim();
+            if (temp.firstElementChild) {
+                card.replaceWith(temp.firstElementChild);
+                patchedAny = true;
+                touchedKlassen.add(klas);
+            }
+        }
+    });
+
+    if (!patchedAny) return false;
+
+    // Update header & touched class progress badges in-place (O(1) via index)
+    const leerjaar = state.leerjaren.find(l => l.naam === klassenState.geselecteerdLeerjaar);
+    if (leerjaar) {
+        let alleVakken = state.vakken.filter(v => v.leerjaar === leerjaar.naam);
+        if (klassenState.geselecteerdVak && klassenState.geselecteerdVak !== 'alle') {
+            alleVakken = alleVakken.filter(v => v.naam === klassenState.geselecteerdVak);
+        }
+        const klassenToShow = (!klassenState.geselecteerdeKlas || klassenState.geselecteerdeKlas === 'alle')
+            ? (leerjaar.klassen || [])
+            : [klassenState.geselecteerdeKlas];
+
+        const yearStats = calculateUnfilteredLeerjaarProgress(leerjaar.naam, leerjaar.klassen || [], alleVakken);
+        const yearPct = yearStats.total > 0 ? Math.round((yearStats.selected / yearStats.total) * 100) : 0;
+        let classTotal = 0, classSelected = 0;
+        klassenToShow.forEach(k => {
+            const s = calculateKlasProgressUnfiltered(k, alleVakken);
+            classTotal += s.total;
+            classSelected += s.selected;
+        });
+        const classPct = classTotal > 0 ? Math.round((classSelected / classTotal) * 100) : 0;
+        const classOpen = Math.max(0, classTotal - classSelected);
+
+        const leerjaarTitel = document.getElementById('klassen-leerjaar-titel');
+        if (leerjaarTitel) {
+            leerjaarTitel.innerHTML = `<span style="color:var(--accent-primary)">${escapeHtml(leerjaar.naam)}</span> <span class="klas-pct-badge">${yearPct}% verdeeld</span>`;
+        }
+        const titel = document.getElementById('klassen-klas-titel');
+        if (titel) {
+            const klasLabel = (!klassenState.geselecteerdeKlas || klassenState.geselecteerdeKlas === 'alle')
+                ? 'Alle klassen'
+                : escapeHtml(klassenState.geselecteerdeKlas);
+            const openBadge = classOpen > 0
+                ? ` <span class="klas-open-summary">${classOpen} eenh. open</span>`
+                : ` <span class="klas-done-summary">✓ 100% verdeeld</span>`;
+            titel.innerHTML = `<span style="color:var(--text-primary)">• ${klasLabel}</span>${klassenState.geselecteerdeKlas && klassenState.geselecteerdeKlas !== 'alle' ? ` <span class="klas-pct-badge">${classPct}%</span>` : ''}${openBadge}`;
+        }
+
+        touchedKlassen.forEach(k => {
+            const escK = k.replace(/"/g, '\\"');
+            const hdr = container.querySelector(`.klas-section-header[data-klas="${escK}"]`);
+            if (hdr) {
+                const ks = calculateKlasProgressUnfiltered(k, alleVakken);
+                const kPct = ks.total > 0 ? Math.round((ks.selected / ks.total) * 100) : 0;
+                const kOpen = Math.max(0, ks.total - ks.selected);
+                hdr.innerHTML = `
+                    <h3>🏫 ${escapeHtml(k)}</h3>
+                    <span class="klas-pct-badge">${kPct}%</span>
+                    ${kOpen > 0 ? `<span class="klas-open-summary">${kOpen} eenh. open</span>` : '<span class="klas-done-summary">✓ compleet</span>'}
+                `;
+            }
+        });
+
+        updateKlassenKlasSelector();
+    }
+
+    if (typeof applyDocentHighlightToDOM === 'function') applyDocentHighlightToDOM();
+    return true;
+}
+
+// Fast surgical DOM patcher for Dashboard -> Lessen (avoids rebuilding full 20-class DOM on clicks)
+function patchDashboardLessenLessons(changedLessons, forceInPlace = false) {
+    if (!changedLessons || changedLessons.length === 0 || (dashboardState.onlyOpen && !forceInPlace)) return false;
+    const container = document.getElementById('dashboard-lessen-grid');
+    if (!container) return false;
+
+    const idx = getStateIndex();
+    let patchedAny = false;
+    const touchedLeerjaren = new Set();
+    const touchedKlassen = new Set(); // "leerjaar||klas"
+
+    changedLessons.forEach(({ vakId, klas, periodeKey }) => {
+        const vak = idx.vakById.get(vakId);
+        if (!vak) return;
+        const escKlas = klas.replace(/"/g, '\\"');
+        const row = container.querySelector(`.lessen-vak-row[data-vak-id="${vakId}"][data-klas="${escKlas}"][data-periode="${periodeKey}"]`);
+        if (row) {
+            const temp = document.createElement('div');
+            temp.innerHTML = renderDashboardVakRowHtml(vak, klas, periodeKey).trim();
+            if (temp.firstElementChild) {
+                row.replaceWith(temp.firstElementChild);
+                patchedAny = true;
+                touchedLeerjaren.add(vak.leerjaar);
+                touchedKlassen.add(`${vak.leerjaar}||${klas}`);
+            }
+        }
+    });
+
+    if (!patchedAny) return false;
+
+    // Update affected leerjaar, periode, summary-pill, and class row percentages in-place
+    const selectedKlas = dashboardState.selectedKlas || 'alle';
+    const selectedVak = dashboardState.selectedVak || 'alle';
+
+    touchedLeerjaren.forEach(ljNaam => {
+        const leerjaar = state.leerjaren.find(l => l.naam === ljNaam);
+        if (!leerjaar) return;
+        const escLj = ljNaam.replace(/"/g, '\\"');
+        const section = container.querySelector(`.lessen-leerjaar-section[data-leerjaar="${escLj}"]`);
+        if (!section) return;
+
+        const allVakken = state.vakken.filter(v => v.leerjaar === ljNaam);
+        const filteredVakken = selectedVak !== 'alle' ? allVakken.filter(v => v.naam === selectedVak) : allVakken;
+        const allKlassen = leerjaar.klassen || [];
+        const visibleKlassen = selectedKlas !== 'alle' ? allKlassen.filter(k => k === selectedKlas) : allKlassen;
+
+        // Leerjaar badge
+        const ljStats = calculateUnfilteredLeerjaarProgress(ljNaam, allKlassen, allVakken);
+        const ljPct = ljStats.total > 0 ? Math.round((ljStats.selected / ljStats.total) * 100) : 0;
+        const ljBadge = section.querySelector('.lessen-progress-badge');
+        if (ljBadge) ljBadge.textContent = `${ljPct}%`;
+
+        // Periode column badges (P1..P4)
+        [1, 2, 3, 4].forEach(p => {
+            const pStats = calculatePeriodeProgress(ljNaam, visibleKlassen, allVakken, p);
+            const pPct = pStats.total > 0 ? Math.round((pStats.selected / pStats.total) * 100) : 0;
+            const pBadge = section.querySelector(`.lessen-header-periode[data-periode-col="${p}"] .lessen-progress-small`);
+            if (pBadge) pBadge.textContent = `${pPct}%`;
+        });
+
+        // Summary pills & row progress for touched klassen in this leerjaar
+        touchedKlassen.forEach(key => {
+            const [kLj, klas] = key.split('||');
+            if (kLj !== ljNaam) return;
+            const escK = klas.replace(/"/g, '\\"');
+            const kStats = calculateKlasProgress(ljNaam, klas, allVakken);
+            const kPct = kStats.total > 0 ? Math.round((kStats.selected / kStats.total) * 100) : 0;
+            const pill = section.querySelector(`.lessen-klas-summary-item[data-klas="${escK}"]`);
+            if (pill) {
+                pill.classList.toggle('has-open', kStats.total > kStats.selected);
+                pill.classList.toggle('all-done', kStats.total <= kStats.selected);
+                const pctSpan = pill.querySelector('.lessen-klas-summary-pct');
+                if (pctSpan) pctSpan.textContent = `${kPct}%`;
+            }
+
+            // Update BASIS / OW1 / OW2 row percentages
+            const klasGroup = section.querySelector(`.lessen-klas-group[data-klas="${escK}"]`);
+            if (klasGroup) {
+                const basisEl = klasGroup.querySelector('.lessen-klas-row[data-row-type="basis"] .lessen-klas-progress');
+                if (basisEl) basisEl.textContent = `${calcKlasRowTypePct(klas, filteredVakken, 'basis')}%`;
+                const ow1El = klasGroup.querySelector('.lessen-klas-row[data-row-type="ow1"] .lessen-klas-progress');
+                if (ow1El) ow1El.textContent = `${calcKlasRowTypePct(klas, filteredVakken, 'ow1')}%`;
+                const ow2El = klasGroup.querySelector('.lessen-klas-row[data-row-type="ow2"] .lessen-klas-progress');
+                if (ow2El) ow2El.textContent = `${calcKlasRowTypePct(klas, filteredVakken, 'ow2')}%`;
+            }
+        });
+    });
+
+    updateOverallProgressBar();
+    if (typeof applyDocentHighlightToDOM === 'function') applyDocentHighlightToDOM();
+    return true;
+}
+
+// Refresh currently active views + brush bar + urenbonnetje after any quick-assign edit
+function refreshAfterQuickAssign(changedLessons = null) {
+    saveToLocalStorage();
+    updateAllBrushBars();
+
+    const activeView = document.querySelector('.view.active')?.id;
+    if (activeView === 'view-klassen') {
+        if (!patchKlassenViewLessons(changedLessons)) {
+            renderKlassenCurriculum();
+        }
+    } else if (activeView === 'view-dashboard') {
+        if (dashboardState.currentNiveau === 1) {
+            if (!patchDashboardLessenLessons(changedLessons)) {
+                renderDashboardLessen();
+            }
+        } else if (dashboardState.currentNiveau === 2) {
+            renderDashboardTaken();
+        } else if (dashboardState.currentNiveau === 3) {
+            renderDashboardPvi();
+        }
+    } else if (activeView === 'view-taken') {
+        renderTakenSelectie();
+    } else if (activeView === 'view-verdeling') {
+        renderVerdelingView();
+    } else if (activeView === 'view-docenten') {
+        renderDocentenLijst();
+    }
+
+    if (typeof renderUrenbonnetje === 'function') {
+        renderUrenbonnetje();
+    }
+}
+
+// ---- BRUSH MODE ----
+
+function setBrushDocent(docentId) {
+    const newId = docentId || null;
+    quickAssignState.brushDocentId = (quickAssignState.brushDocentId === newId) ? null : newId;
+    if (quickAssignState.brushDocentId) {
+        recordRecentDocent(quickAssignState.brushDocentId);
+        autoFocusUrenbonnetje(quickAssignState.brushDocentId);
+        const docent = getStateIndex().docentById.get(quickAssignState.brushDocentId);
+        showToast(`🖌️ Kwast-modus aan: ${docent?.naam || ''} (klik lessen om toe te wijzen, Esc = uit)`);
+    }
+    closeQuickAssignPopover();
+    updateAllBrushBars();
+    renderUrenbonnetje();
+    document.body.classList.toggle('brush-mode-active', !!quickAssignState.brushDocentId);
+}
+window.setBrushDocent = setBrushDocent;
+
+function setBrushDocentFromSelect(docentId) {
+    quickAssignState.brushDocentId = docentId || null;
+    if (quickAssignState.brushDocentId) {
+        recordRecentDocent(quickAssignState.brushDocentId);
+        autoFocusUrenbonnetje(quickAssignState.brushDocentId);
+    }
+    closeQuickAssignPopover();
+    updateAllBrushBars();
+    renderUrenbonnetje();
+    document.body.classList.toggle('brush-mode-active', !!quickAssignState.brushDocentId);
+}
+window.setBrushDocentFromSelect = setBrushDocentFromSelect;
+
+function clearBrushMode() {
+    if (!quickAssignState.brushDocentId) return;
+    quickAssignState.brushDocentId = null;
+    updateAllBrushBars();
+    renderUrenbonnetje();
+    document.body.classList.remove('brush-mode-active');
+}
+window.clearBrushMode = clearBrushMode;
+
+function renderBrushBarHtml(barId) {
+    const sorted = sortDocenten(state.docenten);
+    const hoursMap = getDocentHoursMap();
+    const activeId = quickAssignState.brushDocentId;
+    const activeDocent = activeId ? getStateIndex().docentById.get(activeId) : null;
+    const activeHrs = activeDocent ? hoursMap[activeDocent.id] : null;
+
+    const optionsHtml = sorted.map(d => {
+        const hrs = hoursMap[d.id];
+        const diff = hrs ? hrs.onderwijsVerschil : 0;
+        const sign = diff >= 0 ? '+' : '';
+        return `<option value="${d.id}" ${activeId === d.id ? 'selected' : ''}>${escapeHtml(d.naam)} (${sign}${diff.toFixed(0)}u)</option>`;
+    }).join('');
+
+    const recentPills = quickAssignState.recentDocentIds
+        .map(id => getStateIndex().docentById.get(id))
+        .filter(Boolean)
+        .map(d => {
+            const hrs = hoursMap[d.id];
+            const diff = hrs ? hrs.onderwijsVerschil : 0;
+            const sign = diff >= 0 ? '+' : '';
+            const cls = diff >= 0 ? 'pos' : 'neg';
+            const isAct = activeId === d.id;
+            return `<button type="button" class="brush-recent-pill ${isAct ? 'active' : ''}" onclick="setBrushDocent('${d.id}')" title="Klik om ${escapeHtml(d.naam)} als kwast te gebruiken">
+                <span>${escapeHtml(d.naam)}</span>
+                <span class="brush-pill-saldo ${cls}">${sign}${diff.toFixed(0)}u</span>
+            </button>`;
+        }).join('');
+
+    let activeBadge = '';
+    if (activeDocent && activeHrs) {
+        const sign = activeHrs.onderwijsVerschil >= 0 ? '+' : '';
+        const cls = activeHrs.onderwijsVerschil >= 0 ? 'pos' : 'neg';
+        const gemWk = ((activeHrs.basisKlokuren[1] + activeHrs.basisKlokuren[2] + activeHrs.basisKlokuren[3] + activeHrs.basisKlokuren[4]) / 4).toFixed(1);
+        activeBadge = `
+            <span class="brush-active-status">
+                Kwast: <strong>${escapeHtml(activeDocent.naam)}</strong>
+                <span class="brush-pill-wk">${gemWk}u/wk</span>
+                <span class="brush-pill-saldo ${cls}">(${sign}${activeHrs.onderwijsVerschil.toFixed(0)}u)</span>
+                <span class="brush-hint-inline">• Klik of veeg (sleep) • Shift+klik = popover</span>
+            </span>
+            <button type="button" class="btn-brush-off" onclick="clearBrushMode()" title="Kwast-modus uitschakelen (Esc)">✕ Uit</button>
+        `;
+    } else {
+        activeBadge = `<span class="brush-hint-inline">👆 Klik les = koppelen • Alt+klik blokje = Urenbonnetje</span>`;
+    }
+
+    const bonnetjeOpen = !urenbonnetjeState.collapsed && state.docenten.length > 0;
+    const bonnetjeBtn = state.docenten.length > 0
+        ? `<button type="button" class="btn-bonnetje-toggle ${bonnetjeOpen ? 'active' : ''}" onclick="toggleUrenbonnetjeCollapsed()" title="Toon of verberg het live Urenbonnetje">🧾 Urenbonnetje</button>`
+        : '';
+    const lastUndo = assignmentUndoStack.length > 0 ? assignmentUndoStack[assignmentUndoStack.length - 1] : null;
+    const undoBtn = lastUndo
+        ? `<button type="button" class="btn-brush-undo" onclick="undoLastAssignment()" title="Ongedaan maken (Ctrl+Z): ${escapeHtml(lastUndo.label)}">↩️</button>`
+        : '';
+
+    return `
+        <div class="brush-bar ${activeId ? 'is-active' : ''}" id="${barId}">
+            <div class="brush-bar-left">
+                <label class="brush-label">🖌️ Kwast:</label>
+                <select class="brush-docent-select" onchange="setBrushDocentFromSelect(this.value)">
+                    <option value="">Uit (Popover-modus)</option>
+                    ${optionsHtml}
+                </select>
+                ${recentPills ? `<div class="brush-recent-list">${recentPills}</div>` : ''}
+            </div>
+            <div class="brush-bar-right">
+                ${activeBadge}
+                ${undoBtn}
+                ${bonnetjeBtn}
+            </div>
+        </div>
+    `;
+}
+
+function updateAllBrushBars() {
+    const activeView = document.querySelector('.view.active');
+    const slots = activeView
+        ? activeView.querySelectorAll('.brush-bar-slot')
+        : document.querySelectorAll('.brush-bar-slot');
+    slots.forEach(slot => {
+        const barId = slot.dataset.barId || 'brush-bar';
+        slot.innerHTML = renderBrushBarHtml(barId);
+    });
+}
+
+// ---- BRUSH CLICK-AND-DRAG ("VEGEN") ENGINE ----
+
+let brushDragState = {
+    active: false,
+    scope: 'lesson', // 'lesson' | 'unit'
+    action: 'paint', // 'paint' | 'erase'
+    brushId: null,
+    preSnapshot: null,
+    appliedKeys: new Set(),
+    changedLessons: new Map(),
+    changedItems: 0,
+    lastPeriodeKey: null,
+    suppressNextClick: false
+};
+
+function isInsideActiveLessonGrid(el) {
+    if (!el) return false;
+    const activeView = document.querySelector('.view.active');
+    if (!activeView) return false;
+    const grid = activeView.querySelector('#klassen-curriculum-grid, #dashboard-lessen-grid');
+    return !!(grid && grid.contains(el));
+}
+
+function applyBrushDragStep(el) {
+    if (!brushDragState.active || !el || !isInsideActiveLessonGrid(el)) return;
+
+    const { scope, action, brushId, appliedKeys, changedLessons } = brushDragState;
+    const idx = getStateIndex();
+
+    if (scope === 'unit') {
+        const vakId = el.dataset.vakId;
+        const klas = el.dataset.klas;
+        const periodeKey = el.dataset.periode;
+        const unitNum = parseInt(el.dataset.unitNum, 10);
+        if (!vakId || !klas || !periodeKey || isNaN(unitNum)) return;
+
+        const vak = idx.vakById.get(vakId);
+        // Never paint individual units on non-splittable lessons during unit-drag
+        if (!vak || vak.splitsbaar === false) return;
+
+        const blokjeId = `${vakId}-${klas}-${periodeKey}-${unitNum}`;
+        if (appliedKeys.has(blokjeId)) return;
+        appliedKeys.add(blokjeId);
+
+        const existing = idx.toewijzingByBlokjeId.get(blokjeId);
+        let didChange = false;
+
+        if (action === 'paint') {
+            // Safety guardrail: only fill EMPTY units during drag (never overwrite other teachers)
+            if (!existing) {
+                state.toewijzingen.push({ blokjeId, docentId: brushId, periode: periodeKey });
+                didChange = true;
+            }
+        } else if (action === 'erase') {
+            // Safety guardrail: only erase THIS brush teacher's units
+            if (existing && existing.docentId === brushId) {
+                state.toewijzingen = state.toewijzingen.filter(t => t.blokjeId !== blokjeId);
+                didChange = true;
+            }
+        }
+
+        if (didChange) {
+            invalidateStateIndex();
+            brushDragState.changedItems++;
+            brushDragState.lastPeriodeKey = periodeKey;
+            const lessonKey = `${vakId}|${klas}|${periodeKey}`;
+            const lessonRef = { vakId, klas, periodeKey };
+            changedLessons.set(lessonKey, lessonRef);
+            patchSingleUnitElementInPlace(el, vak, vakId, klas, periodeKey, action === 'paint' ? brushId : null);
+            autoFocusUrenbonnetje(brushId, periodeKey);
+            renderUrenbonnetje();
+        }
+        return;
+    }
+
+    // scope === 'lesson'
+    const vakId = el.dataset.vakId;
+    const klas = el.dataset.klas;
+    const periodeKey = el.dataset.periode;
+    if (!vakId || !klas || !periodeKey) return;
+
+    const lessonKey = `${vakId}|${klas}|${periodeKey}`;
+    if (appliedKeys.has(lessonKey)) return;
+    appliedKeys.add(lessonKey);
+
+    const vak = idx.vakById.get(vakId);
+    if (!vak) return;
+
+    const info = getLessonAssignments(vakId, klas, periodeKey);
+    const isSplitsbaar = vak.splitsbaar !== false;
+    let didChange = false;
+
+    if (action === 'paint') {
+        // Safety guardrail: only fill OPEN units (never overwrite another teacher's assigned units)
+        if (info.openCount > 0) {
+            if (!isSplitsbaar && info.assignedCount === 0) {
+                applyLessonDistribution(vakId, klas, periodeKey, [{ docentId: brushId, count: info.total }]);
+                didChange = true;
+            } else if (isSplitsbaar) {
+                const existingDist = info.byDocent.map(d => ({ docentId: d.docentId, count: d.count }));
+                const forBrush = existingDist.find(d => d.docentId === brushId);
+                if (forBrush) {
+                    forBrush.count += info.openCount;
+                } else {
+                    existingDist.push({ docentId: brushId, count: info.openCount });
+                }
+                applyLessonDistribution(vakId, klas, periodeKey, existingDist);
+                didChange = true;
+            }
+        }
+    } else if (action === 'erase') {
+        // Safety guardrail: remove ONLY brushId's units, keeping any other split teachers intact
+        if (info.byDocent.some(d => d.docentId === brushId)) {
+            const remainingDist = info.byDocent
+                .filter(d => d.docentId !== brushId)
+                .map(d => ({ docentId: d.docentId, count: d.count }));
+            applyLessonDistribution(vakId, klas, periodeKey, remainingDist);
+            didChange = true;
+        }
+    }
+
+    if (didChange) {
+        brushDragState.changedItems++;
+        brushDragState.lastPeriodeKey = periodeKey;
+        const lessonRef = { vakId, klas, periodeKey };
+        changedLessons.set(lessonKey, lessonRef);
+        patchSingleLessonDuringDrag(lessonRef, periodeKey);
+    }
+}
+
+function patchSingleUnitElementInPlace(el, vak, vakId, klas, periodeKey, newDocentId) {
+    const idx = getStateIndex();
+    const docent = newDocentId ? idx.docentById.get(newDocentId) : null;
+    const afk = docent ? (docent.naam || '').substring(0, 3).toLowerCase() : '+';
+    const isFilled = !!docent;
+
+    el.dataset.docentId = newDocentId || '';
+    el.textContent = afk;
+
+    if (el.classList.contains('klas-unit-box')) {
+        el.classList.toggle('filled', isFilled);
+        el.classList.toggle('open', !isFilled);
+        el.style.background = isFilled ? vak.kleur : '';
+        el.style.borderColor = isFilled ? vak.kleur : '';
+
+        // Update parent card status badge in-place without detaching sibling unit boxes
+        const card = el.closest('.klas-les-card');
+        if (card) {
+            const info = getLessonAssignments(vakId, klas, periodeKey);
+            card.classList.remove('status-empty', 'status-partial', 'status-complete');
+            card.classList.add(`status-${info.status}`);
+            const statusEl = card.querySelector('.klas-les-status');
+            if (statusEl) {
+                if (info.status === 'empty') {
+                    statusEl.innerHTML = `<span class="klas-les-badge open">+ Koppel (${info.total}e)</span>`;
+                } else if (info.status === 'partial') {
+                    const names = info.byDocent.map(d => `${escapeHtml(d.docent?.naam || '?')} (${d.count})`).join(', ');
+                    statusEl.innerHTML = `<span class="klas-les-assigned-names">${names}</span> <span class="klas-les-badge partial">${info.openCount} open</span>`;
+                } else {
+                    const names = info.byDocent.map(d =>
+                        info.byDocent.length > 1
+                            ? `${escapeHtml(d.docent?.naam || '?')} (${d.count})`
+                            : escapeHtml(d.docent?.naam || '?')
+                    ).join(' • ');
+                    statusEl.innerHTML = `<span class="klas-les-badge complete">✓ ${names}</span>`;
+                }
+            }
+        }
+    } else if (el.classList.contains('lessen-eenheid')) {
+        el.classList.toggle('geselecteerd', isFilled);
+        el.classList.toggle('beschikbaar', !isFilled);
+        el.style.background = isFilled ? vak.kleur : 'rgba(245, 158, 11, 0.12)';
+        el.style.borderColor = vak.kleur;
+
+        const row = el.closest('.lessen-vak-row');
+        if (row) {
+            const info = getLessonAssignments(vakId, klas, periodeKey);
+            row.classList.toggle('has-open', info.openCount > 0);
+            row.classList.toggle('all-done', info.openCount === 0);
+        }
+    }
+
+    if (typeof applyDocentHighlightToDOM === 'function') applyDocentHighlightToDOM();
+}
+
+function patchSingleLessonDuringDrag(lessonRef, periodeKey) {
+    const activeView = document.querySelector('.view.active')?.id;
+    // forceInPlace = true prevents rows from jumping under the cursor when "onlyOpen" is active
+    if (activeView === 'view-klassen') {
+        patchKlassenViewLessons([lessonRef], true);
+    } else if (activeView === 'view-dashboard' && dashboardState.currentNiveau === 1) {
+        patchDashboardLessenLessons([lessonRef], true);
+    }
+    autoFocusUrenbonnetje(brushDragState.brushId, periodeKey);
+    renderUrenbonnetje();
+}
+
+function startBrushDrag(event) {
+    if (event.button !== 0) return;
+    if (!quickAssignState.brushDocentId) return;
+    if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (quickAssignState.isOpen || !canUserEdit()) return;
+
+    const unitEl = event.target.closest?.('.klas-unit-box, .lessen-eenheid');
+    const lessonEl = event.target.closest?.('.klas-les-card, .lessen-vak-row.clickable');
+    const hitEl = unitEl || lessonEl;
+    if (!hitEl || !isInsideActiveLessonGrid(hitEl)) return;
+
+    const idx = getStateIndex();
+    const brushId = quickAssignState.brushDocentId;
+    let scope = 'lesson';
+    let targetEl = lessonEl || hitEl;
+
+    if (unitEl) {
+        const uVak = idx.vakById.get(unitEl.dataset.vakId);
+        if (uVak && uVak.splitsbaar !== false) {
+            scope = 'unit';
+            targetEl = unitEl;
+        }
+    }
+
+    let action = null;
+    if (scope === 'unit') {
+        const blokjeId = `${targetEl.dataset.vakId}-${targetEl.dataset.klas}-${targetEl.dataset.periode}-${targetEl.dataset.unitNum}`;
+        const existing = idx.toewijzingByBlokjeId.get(blokjeId);
+        if (!existing) {
+            action = 'paint';
+        } else if (existing.docentId === brushId) {
+            action = 'erase';
+        } else {
+            // Owned by another teacher: let normal single-click handler decide
+            return;
+        }
+    } else {
+        const vakId = targetEl.dataset.vakId;
+        const klas = targetEl.dataset.klas;
+        const periodeKey = targetEl.dataset.periode;
+        const vak = idx.vakById.get(vakId);
+        if (!vak) return;
+        const info = getLessonAssignments(vakId, klas, periodeKey);
+        const isSplitsbaar = vak.splitsbaar !== false;
+
+        if (info.byDocent.length === 1 && info.byDocent[0].docentId === brushId && info.openCount === 0) {
+            action = 'erase';
+        } else if (info.openCount > 0 && (isSplitsbaar || info.assignedCount === 0)) {
+            action = 'paint';
+        } else {
+            // Fully owned by another teacher or split with 0 open -> let normal click handler run
+            return;
+        }
+    }
+
+    event.preventDefault(); // Prevent accidental text selection while dragging
+
+    brushDragState.active = true;
+    brushDragState.scope = scope;
+    brushDragState.action = action;
+    brushDragState.brushId = brushId;
+    brushDragState.preSnapshot = captureUndoSnapshot();
+    brushDragState.appliedKeys = new Set();
+    brushDragState.changedLessons = new Map();
+    brushDragState.changedItems = 0;
+    brushDragState.lastPeriodeKey = null;
+    brushDragState.suppressNextClick = true;
+
+    document.body.classList.add('brush-dragging');
+    applyBrushDragStep(targetEl);
+}
+
+function continueBrushDrag(event) {
+    if (!brushDragState.active) return;
+    if (typeof event.buttons === 'number' && event.buttons === 0) {
+        finishBrushDrag();
+        return;
+    }
+
+    const rawTarget = (event.target && event.target !== document)
+        ? event.target
+        : document.elementFromPoint(event.clientX, event.clientY);
+    if (!rawTarget || !rawTarget.closest) return;
+
+    const hitEl = brushDragState.scope === 'unit'
+        ? rawTarget.closest('.klas-unit-box, .lessen-eenheid')
+        : rawTarget.closest('.klas-les-card, .lessen-vak-row.clickable');
+
+    if (hitEl) {
+        applyBrushDragStep(hitEl);
+    }
+}
+
+function finishBrushDrag() {
+    if (!brushDragState.active) return;
+
+    const { scope, action, brushId, preSnapshot, changedItems, lastPeriodeKey, changedLessons } = brushDragState;
+    brushDragState.active = false;
+    document.body.classList.remove('brush-dragging');
+
+    // Suppress the synthetic click event fired right after mouseup, then clear immediately
+    setTimeout(() => {
+        brushDragState.suppressNextClick = false;
+    }, 0);
+
+    if (changedItems > 0) {
+        const docent = getStateIndex().docentById.get(brushId);
+        const docentNaam = docent?.naam || '';
+        const itemWord = scope === 'unit'
+            ? (changedItems === 1 ? 'eenheid' : 'eenheden')
+            : (changedItems === 1 ? 'les' : 'lessen');
+        const label = action === 'paint'
+            ? `${changedItems} ${itemWord} → ${docentNaam}`
+            : `${changedItems} ${itemWord} gewist (${docentNaam})`;
+
+        pushUndoSnapshot(label, preSnapshot);
+        recordRecentDocent(brushId);
+        autoFocusUrenbonnetje(brushId, lastPeriodeKey);
+        saveToLocalStorage();
+        updateAllBrushBars();
+
+        // Sync percentages / hide newly completed rows when "Alleen openstaand" is active
+        const activeView = document.querySelector('.view.active')?.id;
+        const touchedList = Array.from(changedLessons.values());
+        if (activeView === 'view-klassen') {
+            if (klassenState.onlyOpen) {
+                renderKlassenCurriculum();
+            } else if (scope === 'unit') {
+                patchKlassenViewLessons(touchedList, false);
+            }
+        } else if (activeView === 'view-dashboard' && dashboardState.currentNiveau === 1) {
+            if (dashboardState.onlyOpen) {
+                renderDashboardLessen();
+            } else if (scope === 'unit') {
+                patchDashboardLessenLessons(touchedList, false);
+            }
+        }
+        renderUrenbonnetje();
+
+        if (changedItems > 1) {
+            const msg = action === 'paint'
+                ? `🖌️ ${changedItems} ${itemWord} gekoppeld aan ${docentNaam}`
+                : `🧹 ${changedItems} ${itemWord} gewist`;
+            showToast(msg, { undoable: true });
+        }
+    }
+}
+
+// ---- CLICK HANDLERS FOR LESSONS & UNITS (shared by Klassen & Dashboard) ----
+
+function handleLessonQuickClick(event, el) {
+    if (event) event.stopPropagation();
+    if (brushDragState.suppressNextClick) return;
+    if (!canUserEdit()) return;
+
+    const vakId = el.dataset.vakId;
+    const klas = el.dataset.klas;
+    const periodeKey = el.dataset.periode;
+    if (!vakId || !klas || !periodeKey) return;
+
+    if (state.docenten.length === 0) {
+        alert('Voeg eerst teamleden toe onder het tabblad Teamleden.');
+        return;
+    }
+
+    // If Brush Mode is active and Shift is NOT held, apply brush directly!
+    if (quickAssignState.brushDocentId && !event?.shiftKey) {
+        const idx = getStateIndex();
+        const vak = idx.vakById.get(vakId);
+        if (!vak) return;
+        const brushId = quickAssignState.brushDocentId;
+        const brushDocent = idx.docentById.get(brushId);
+        const info = getLessonAssignments(vakId, klas, periodeKey);
+        const isSplitsbaar = vak.splitsbaar !== false;
+
+        // If already 100% assigned to brush docent -> toggle off (clear)
+        if (info.byDocent.length === 1 && info.byDocent[0].docentId === brushId && info.openCount === 0) {
+            pushUndoSnapshot(`Wis ${vak.naam} (${klas} ${periodeKey})`);
+            applyLessonDistribution(vakId, klas, periodeKey, []);
+            refreshAfterQuickAssign([{ vakId, klas, periodeKey }]);
+            return;
+        }
+
+        // Non-splittable or empty -> assign whole lesson to brush docent
+        if (!isSplitsbaar || info.assignedCount === 0) {
+            pushUndoSnapshot(`${vak.naam} (${klas} ${periodeKey}) → ${brushDocent?.naam || ''}`);
+            applyLessonDistribution(vakId, klas, periodeKey, [{ docentId: brushId, count: info.total }]);
+            refreshAfterQuickAssign([{ vakId, klas, periodeKey }]);
+            return;
+        }
+
+        // Splittable & partially open -> fill remaining open units with brush docent!
+        if (info.openCount > 0) {
+            pushUndoSnapshot(`${vak.naam} (${klas} ${periodeKey}) → ${brushDocent?.naam || ''}`);
+            const existingDist = info.byDocent.map(d => ({ docentId: d.docentId, count: d.count }));
+            const existingForBrush = existingDist.find(d => d.docentId === brushId);
+            if (existingForBrush) {
+                existingForBrush.count += info.openCount;
+            } else {
+                existingDist.push({ docentId: brushId, count: info.openCount });
+            }
+            applyLessonDistribution(vakId, klas, periodeKey, existingDist);
+            refreshAfterQuickAssign([{ vakId, klas, periodeKey }]);
+            return;
+        }
+
+        // Splittable & fully assigned to 1 other docent -> reassign to brush docent
+        if (info.byDocent.length === 1) {
+            pushUndoSnapshot(`${vak.naam} (${klas} ${periodeKey}) → ${brushDocent?.naam || ''}`);
+            applyLessonDistribution(vakId, klas, periodeKey, [{ docentId: brushId, count: info.total }]);
+            refreshAfterQuickAssign([{ vakId, klas, periodeKey }]);
+            return;
+        }
+
+        // Already split across multiple docents -> open popover to avoid accidental overwrite
+        openLessonQuickAssign(vakId, klas, periodeKey, el);
+        return;
+    }
+
+    openLessonQuickAssign(vakId, klas, periodeKey, el);
+}
+window.handleLessonQuickClick = handleLessonQuickClick;
+
+function handleUnitQuickClick(event, el) {
+    if (brushDragState.suppressNextClick) {
+        if (event) event.stopPropagation();
+        return;
+    }
+    if (!canUserEdit()) return;
+    // Alt+click on an assigned unit -> inspect that teacher in the Urenbonnetje!
+    if (event?.altKey && el.dataset.docentId) {
+        event.stopPropagation();
+        if (typeof openUrenbonnetjeForDocent === 'function') {
+            openUrenbonnetjeForDocent(el.dataset.docentId, el.dataset.periode);
+        }
+        return;
+    }
+    // In brush mode on a splittable lesson (without Shift), paint/toggle this exact single unit!
+    if (quickAssignState.brushDocentId && !event?.shiftKey) {
+        const vakId = el.dataset.vakId;
+        const klas = el.dataset.klas;
+        const periodeKey = el.dataset.periode;
+        const unitNum = parseInt(el.dataset.unitNum, 10);
+        const idx = getStateIndex();
+        const vak = idx.vakById.get(vakId);
+        if (vak && vak.splitsbaar !== false && !isNaN(unitNum)) {
+            event.stopPropagation();
+            const blokjeId = `${vakId}-${klas}-${periodeKey}-${unitNum}`;
+            const brushId = quickAssignState.brushDocentId;
+            const brushDocent = idx.docentById.get(brushId);
+            const existing = idx.toewijzingByBlokjeId.get(blokjeId);
+            pushUndoSnapshot(`Eenheid ${vak.naam} (${klas} ${periodeKey}) → ${brushDocent?.naam || ''}`);
+            if (existing && existing.docentId === brushId) {
+                state.toewijzingen = state.toewijzingen.filter(t => t.blokjeId !== blokjeId);
+            } else {
+                state.toewijzingen = state.toewijzingen.filter(t => t.blokjeId !== blokjeId);
+                state.toewijzingen.push({ blokjeId, docentId: brushId, periode: periodeKey });
+                recordRecentDocent(brushId);
+            }
+            invalidateStateIndex();
+            if (typeof autoFocusUrenbonnetje === 'function') {
+                autoFocusUrenbonnetje(brushId, periodeKey);
+            }
+            refreshAfterQuickAssign([{ vakId, klas, periodeKey }]);
+            return;
+        }
+    }
+    // Otherwise let it open the lesson popover cleanly
+    const parentRow = el.closest('[data-vak-id][data-klas][data-periode]') || el;
+    handleLessonQuickClick(event, parentRow);
+}
+window.handleUnitQuickClick = handleUnitQuickClick;
+
+// ---- LESSON QUICK-ASSIGN POPOVER ----
+
+function openLessonQuickAssign(vakId, klas, periodeKey, anchorEl) {
+    const vak = state.vakken.find(v => v.id === vakId);
+    if (!vak) return;
+
+    const info = getLessonAssignments(vakId, klas, periodeKey);
+    const isSplitsbaar = vak.splitsbaar !== false && info.total > 1;
+
+    quickAssignState.isOpen = true;
+    quickAssignState.type = 'lesson';
+    quickAssignState.vakId = vakId;
+    quickAssignState.klas = klas;
+    quickAssignState.periodeKey = periodeKey;
+    quickAssignState.anchorEl = anchorEl;
+    quickAssignState.searchQuery = '';
+    quickAssignState.highlightedIndex = 0;
+
+    // Highlight active period in Urenbonnetje (and auto-focus existing docent if single & unpinned)
+    urenbonnetjeState.activePeriodeKey = periodeKey;
+    if (info.byDocent.length === 1 && !urenbonnetjeState.pinned) {
+        urenbonnetjeState.docentId = info.byDocent[0].docentId;
+    }
+
+    // Auto-detect whether to open in split mode or single-docent mode
+    if (isSplitsbaar && (info.byDocent.length >= 2 || (info.byDocent.length === 1 && info.openCount > 0))) {
+        quickAssignState.mode = 'split';
+        quickAssignState.slots = info.byDocent.map(d => ({ docentId: d.docentId, count: d.count }));
+        if (info.openCount > 0) {
+            quickAssignState.slots.push({ docentId: null, count: info.openCount });
+            quickAssignState.activeSlotIndex = quickAssignState.slots.length - 1;
+        } else {
+            quickAssignState.activeSlotIndex = 0;
+        }
+    } else {
+        quickAssignState.mode = 'single';
+        quickAssignState.slots = [{
+            docentId: info.byDocent[0]?.docentId || null,
+            count: info.total
+        }];
+        quickAssignState.activeSlotIndex = 0;
+    }
+
+    renderQuickAssignPopover(true);
+    renderUrenbonnetje();
+}
+window.openLessonQuickAssign = openLessonQuickAssign;
+
+function openTaskQuickAssign(taakId, anchorEl, event) {
+    if (event) event.stopPropagation();
+    if (!canUserEdit()) return;
+    const taak = state.taken.find(t => t.id === taakId);
+    if (!taak) return;
+
+    if (taak.voorIedereen) {
+        showToast('Deze taak geldt automatisch voor alle teamleden.');
+        return;
+    }
+
+    if (state.docenten.length === 0) {
+        alert('Voeg eerst teamleden toe onder het tabblad Teamleden.');
+        return;
+    }
+
+    quickAssignState.isOpen = true;
+    quickAssignState.type = 'task';
+    quickAssignState.taakId = taakId;
+    quickAssignState.anchorEl = anchorEl;
+    quickAssignState.searchQuery = '';
+    quickAssignState.highlightedIndex = 0;
+
+    renderQuickAssignPopover(true);
+}
+window.openTaskQuickAssign = openTaskQuickAssign;
+
+function closeQuickAssignPopover() {
+    const popover = document.getElementById('quick-assign-popover');
+    if (popover) {
+        popover.style.display = 'none';
+        popover.innerHTML = '';
+    }
+    quickAssignState.isOpen = false;
+    quickAssignState.anchorEl = null;
+}
+window.closeQuickAssignPopover = closeQuickAssignPopover;
+
+function positionQuickAssignPopover(anchorEl, cachedRect = null) {
+    const popover = document.getElementById('quick-assign-popover');
+    if (!popover) return;
+
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const margin = 12;
+
+    // Measure anchor BEFORE toggling popover display if not already cached
+    const rect = cachedRect || (anchorEl && document.body.contains(anchorEl) ? anchorEl.getBoundingClientRect() : null);
+
+    // Show synchronously before browser paints so offsetWidth/offsetHeight can be measured
+    popover.style.display = 'block';
+    const popW = popover.offsetWidth || 430;
+    const popH = popover.offsetHeight || 440;
+
+    let left = Math.round((vw - popW) / 2);
+    let top = Math.round((vh - popH) / 2);
+
+    if (rect) {
+        // Prefer below the anchor; if not enough space below, place above; else to the side
+        if (rect.bottom + popH + margin <= vh) {
+            top = rect.bottom + 6;
+            left = rect.left;
+        } else if (rect.top - popH - margin >= 0) {
+            top = rect.top - popH - 6;
+            left = rect.left;
+        } else {
+            top = Math.max(margin, Math.min(rect.top, vh - popH - margin));
+            left = (rect.right + popW + margin <= vw) ? rect.right + 8 : rect.left - popW - 8;
+        }
+    }
+
+    left = Math.max(margin, Math.min(left, vw - popW - margin));
+    top = Math.max(margin, Math.min(top, vh - popH - margin));
+
+    popover.style.left = `${left}px`;
+    popover.style.top = `${top}px`;
+}
+
+function getFilteredQuickAssignDocenten() {
+    const q = (quickAssignState.searchQuery || '').trim().toLowerCase();
+    const sorted = sortDocenten(state.docenten);
+    if (!q) return sorted;
+    return sorted.filter(d => {
+        const naam = (d.naam || '').toLowerCase();
+        const type = (d.docenttype || '').toLowerCase();
+        return naam.includes(q) || type.includes(q);
+    });
+}
+
+function renderQuickAssignPopover(reposition = false) {
+    const popover = document.getElementById('quick-assign-popover');
+    if (!popover || !quickAssignState.isOpen) return;
+
+    // Capture anchor rect BEFORE mutating DOM to avoid read-after-write layout thrashing
+    const cachedRect = (reposition && quickAssignState.anchorEl && document.body.contains(quickAssignState.anchorEl))
+        ? quickAssignState.anchorEl.getBoundingClientRect()
+        : null;
+
+    if (quickAssignState.type === 'task') {
+        renderTaskQuickAssignContent(popover);
+    } else {
+        renderLessonQuickAssignContent(popover);
+    }
+
+    if (reposition) {
+        positionQuickAssignPopover(quickAssignState.anchorEl, cachedRect);
+    }
+
+    // Focus search input cleanly without scrolling page
+    const searchInput = document.getElementById('qa-search-input');
+    if (searchInput) {
+        searchInput.focus({ preventScroll: true });
+        searchInput.setSelectionRange(searchInput.value.length, searchInput.value.length);
+    }
+}
+
+function renderLessonQuickAssignContent(popover) {
+    const { vakId, klas, periodeKey, mode, slots, activeSlotIndex, applyToEmptyPeriods } = quickAssignState;
+    const vak = state.vakken.find(v => v.id === vakId);
+    if (!vak) {
+        closeQuickAssignPopover();
+        return;
+    }
+
+    const total = getVakUnitCount(vak, periodeKey);
+    const isSplitsbaar = vak.splitsbaar !== false && total > 1;
+    const isBasis = periodeKey.startsWith('P');
+    const impactHrs = calcLessonImpactHours(vak, periodeKey, total);
+    const info = getLessonAssignments(vakId, klas, periodeKey);
+
+    // Visual preview strip of the N units
+    const previewUnits = [];
+    if (mode === 'split') {
+        slots.forEach((slot, sIdx) => {
+            const docent = slot.docentId ? state.docenten.find(d => d.id === slot.docentId) : null;
+            const label = docent ? (docent.naam || '').substring(0, 3).toLowerCase() : `D${sIdx + 1}`;
+            const isAct = sIdx === activeSlotIndex;
+            for (let i = 0; i < slot.count; i++) {
+                previewUnits.push(`<span class="qa-unit-pill ${docent ? 'filled' : 'open'} ${isAct ? 'active-slot' : ''}" style="${docent ? `background:${vak.kleur}` : ''}">${escapeHtml(label)}</span>`);
+            }
+        });
+        const allocated = slots.reduce((s, x) => s + x.count, 0);
+        for (let i = allocated; i < total; i++) {
+            previewUnits.push(`<span class="qa-unit-pill empty">·</span>`);
+        }
+    } else {
+        info.units.forEach(u => {
+            const docent = u.docentId ? state.docenten.find(d => d.id === u.docentId) : null;
+            const label = docent ? (docent.naam || '').substring(0, 3).toLowerCase() : '·';
+            previewUnits.push(`<span class="qa-unit-pill ${docent ? 'filled' : 'empty'}" style="${docent ? `background:${vak.kleur}` : ''}">${escapeHtml(label)}</span>`);
+        });
+    }
+
+    // Split presets row (only for splittable lessons with > 1 unit)
+    let splitControlsHtml = '';
+    if (isSplitsbaar) {
+        const presets = generateSplitPresets(total);
+        const currentPattern = mode === 'split' ? slots.map(s => s.count).join('+') : 'single';
+        const presetBtns = presets.map(arr => {
+            const pat = arr.join('+');
+            const isAct = mode === 'split' && currentPattern === pat;
+            return `<button type="button" class="qa-preset-btn ${isAct ? 'active' : ''}" onclick="qaApplySplitPreset([${arr.join(',')}])">${pat}</button>`;
+        }).join('');
+
+        splitControlsHtml = `
+            <div class="qa-split-bar">
+                <span class="qa-split-label">Verdeling:</span>
+                <div class="qa-preset-group">
+                    <button type="button" class="qa-preset-btn ${mode === 'single' ? 'active' : ''}" onclick="qaSetSingleMode()">1 docent (${total})</button>
+                    ${presetBtns}
+                    <button type="button" class="qa-preset-btn" onclick="qaStartCustomSplit()" title="Zelf aantal eenheden per docent instellen">+ Aangepast</button>
+                </div>
+            </div>
+        `;
+    }
+
+    // Active split slots editor
+    let splitSlotsHtml = '';
+    if (isSplitsbaar && mode === 'split') {
+        const usedTotal = slots.reduce((sum, s) => sum + s.count, 0);
+        const unallocated = Math.max(0, total - usedTotal);
+
+        const slotRows = slots.map((slot, idx) => {
+            const docent = slot.docentId ? state.docenten.find(d => d.id === slot.docentId) : null;
+            const isAct = idx === activeSlotIndex;
+            const slotHours = (slot.count * 0.5).toFixed(1);
+            return `
+                <div class="qa-slot-row ${isAct ? 'active' : ''}" onclick="qaSelectSlot(${idx})">
+                    <span class="qa-slot-index">Deel ${idx + 1}</span>
+                    <div class="qa-slot-stepper" onclick="event.stopPropagation()">
+                        <button type="button" class="qa-step-btn" onclick="qaAdjustSlotCount(${idx}, -1)" ${slot.count <= 1 ? 'disabled' : ''}>−</button>
+                        <span class="qa-slot-count">${slot.count}</span>
+                        <button type="button" class="qa-step-btn" onclick="qaAdjustSlotCount(${idx}, 1)" ${slot.count >= total ? 'disabled' : ''}>+</button>
+                    </div>
+                    <span class="qa-slot-hours">${slotHours}u</span>
+                    <span class="qa-slot-docent ${docent ? 'assigned' : 'unassigned'}">
+                        ${docent ? escapeHtml(docent.naam) : '← kies docent hieronder'}
+                    </span>
+                    ${slots.length > 1 ? `<button type="button" class="qa-slot-remove" onclick="event.stopPropagation(); qaRemoveSlot(${idx})" title="Deel verwijderen">×</button>` : ''}
+                </div>
+            `;
+        }).join('');
+
+        splitSlotsHtml = `
+            <div class="qa-slots-container">
+                ${slotRows}
+                <div class="qa-slots-summary">
+                    <span>Verdeeld: <strong>${usedTotal}/${total}</strong> eenheden${unallocated > 0 ? ` <span class="qa-open-badge">(${unallocated} open)</span>` : ''}</span>
+                    ${unallocated > 0 ? `<button type="button" class="qa-add-slot-btn" onclick="qaAddSlotForRemaining()">+ Docent voor ${unallocated} open</button>` : ''}
+                </div>
+            </div>
+        `;
+    }
+
+    // Check if other basisweken periods exist for "Doortrekken P1-P4"
+    const otherPeriodsCount = isBasis
+        ? [1, 2, 3, 4].filter(p => `P${p}` !== periodeKey && (vak.periodes?.[p] || 0) > 0).length
+        : 0;
+
+    let copyControlsHtml = '';
+    if (isBasis && otherPeriodsCount > 0) {
+        copyControlsHtml = `
+            <div class="qa-copy-row">
+                <label class="qa-copy-check">
+                    <input type="checkbox" ${applyToEmptyPeriods ? 'checked' : ''} onchange="qaToggleApplyEmptyPeriods(this.checked)">
+                    <span>Direct ook naar lege periodes (P1–P4)</span>
+                </label>
+                ${info.assignedCount > 0 ? `
+                    <button type="button" class="qa-copy-now-btn" onclick="qaCopyToOtherPeriods()" title="Kopieer huidige verdeling naar alle andere periodes van dit vak in ${escapeHtml(klas)}">
+                        ↻ Kopieer P1–P4
+                    </button>
+                ` : ''}
+            </div>
+        `;
+    }
+
+    const pickHint = (mode === 'split')
+        ? `Kies docent voor <strong>Deel ${activeSlotIndex + 1}</strong> (${slots[activeSlotIndex]?.count || 0} eenh.):`
+        : `Kies 1 teamlid voor alle <strong>${total} eenheden</strong>:`;
+
+    popover.innerHTML = `
+        <div class="qa-header" style="border-left: 4px solid ${vak.kleur}">
+            <div class="qa-header-info">
+                <div class="qa-title">
+                    <span>${escapeHtml(vak.naam)}</span>
+                    <span class="qa-badge-split">${vak.splitsbaar !== false ? '✂️ Splitsbaar' : '🔒 Niet splitsbaar'}</span>
+                </div>
+                <div class="qa-subtitle">
+                    <strong>${escapeHtml(klas)}</strong> • ${escapeHtml(periodeKey)} • ${total} eenh. (${(total * 0.5).toFixed(1)}u/wk • ${impactHrs.toFixed(1)}u incl. VZNZ)
+                </div>
+            </div>
+            <button type="button" class="qa-close" onclick="closeQuickAssignPopover()" title="Sluiten (Esc)">×</button>
+        </div>
+
+        <div class="qa-preview-strip">${previewUnits.join('')}</div>
+
+        ${splitControlsHtml}
+        ${splitSlotsHtml}
+
+        <div class="qa-picker-section">
+            <div class="qa-picker-hint">${pickHint}</div>
+            <input type="text" id="qa-search-input" class="qa-search-input"
+                   placeholder="🔎 Typ afkorting of docenttype + Enter..."
+                   value="${escapeHtml(quickAssignState.searchQuery)}"
+                   autocomplete="off"
+                   oninput="qaHandleSearchInput(this.value)"
+                   onkeydown="qaHandleSearchKeydown(event)">
+            <div id="qa-docent-list" class="qa-docent-list">
+                ${renderQuickAssignDocentChipsHtml()}
+            </div>
+            <div id="qa-impact-strip" class="qa-impact-strip">
+                ${renderQaImpactStripHtml()}
+            </div>
+        </div>
+
+        ${copyControlsHtml}
+
+        <div class="qa-footer">
+            <button type="button" class="qa-btn-clear" onclick="qaClearLesson()" ${info.assignedCount === 0 ? 'disabled' : ''}>
+                🗑️ Wis les
+            </button>
+            <button type="button" class="qa-btn-done" onclick="closeQuickAssignPopover()">
+                ${mode === 'split' ? '✓ Klaar' : 'Sluiten'}
+            </button>
+        </div>
+    `;
+}
+
+function renderQuickAssignDocentChipsHtml() {
+    const filtered = getFilteredQuickAssignDocenten();
+    if (filtered.length === 0) {
+        return '<div class="qa-empty">Geen teamleden gevonden</div>';
+    }
+
+    const hoursMap = getDocentHoursMap();
+    const isTask = quickAssignState.type === 'task';
+    const periodeKey = quickAssignState.periodeKey || '';
+    const isOW = periodeKey.startsWith('OW');
+    const pNum = !isTask && !isOW ? parseInt(periodeKey.replace('P', ''), 10) : 0;
+    const owNum = !isTask && isOW ? parseInt(periodeKey.substring(2), 10) : 0;
+
+    let assignedSet = new Set();
+
+    if (isTask) {
+        const dtSet = getStateIndex().docentTakenSet;
+        state.docenten.forEach(d => {
+            if (dtSet.has(`${d.id}|${quickAssignState.taakId}`)) assignedSet.add(d.id);
+        });
+    } else if (quickAssignState.mode === 'split') {
+        const curSlot = quickAssignState.slots[quickAssignState.activeSlotIndex];
+        if (curSlot?.docentId) assignedSet.add(curSlot.docentId);
+    } else {
+        const info = getLessonAssignments(quickAssignState.vakId, quickAssignState.klas, quickAssignState.periodeKey);
+        if (info.byDocent.length === 1 && info.openCount === 0) {
+            assignedSet.add(info.byDocent[0].docentId);
+        }
+    }
+
+    if (quickAssignState.highlightedIndex >= filtered.length) {
+        quickAssignState.highlightedIndex = 0;
+    }
+
+    return filtered.map((d, idx) => {
+        const hrs = hoursMap[d.id];
+        const saldo = isTask ? (hrs?.takenVerschil ?? 0) : (hrs?.onderwijsVerschil ?? 0);
+        const sign = saldo >= 0 ? '+' : '';
+        const saldoCls = saldo >= 0 ? 'pos' : 'neg';
+        const isAssigned = assignedSet.has(d.id);
+        const isHighlighted = idx === quickAssignState.highlightedIndex;
+        const typeText = d.docenttype ? `<span class="qa-chip-type">${escapeHtml(d.docenttype)}</span>` : '';
+
+        let wkBadge = '';
+        if (!isTask && hrs) {
+            const wkVal = isOW ? (hrs.owKlokuren?.[owNum] || 0) : (hrs.basisKlokuren?.[pNum] || 0);
+            const unitSuffix = isOW ? 'u' : 'u/wk';
+            const wkTitle = isOW
+                ? `Huidige lesuren in ${periodeKey} (klokuren)`
+                : `Huidige lesuren per basisweek in ${periodeKey} (klokuren)`;
+            wkBadge = `<span class="qa-chip-wk" title="${wkTitle}">${wkVal.toFixed(1)}${unitSuffix}</span>`;
+        }
+
+        return `
+            <button type="button"
+                    class="qa-docent-chip ${isAssigned ? 'assigned' : ''} ${isHighlighted ? 'highlighted' : ''}"
+                    data-docent-id="${d.id}"
+                    data-idx="${idx}"
+                    onclick="qaPickDocent('${d.id}')"
+                    onmouseenter="qaHoverChip(${idx}, '${d.id}')">
+                <span class="qa-chip-name">${isAssigned ? '✓ ' : ''}${escapeHtml(d.naam)}${typeText}</span>
+                <span class="qa-chip-metrics">
+                    ${wkBadge}
+                    <span class="qa-chip-saldo ${saldoCls}" title="${isTask ? 'Resterend taakuren-saldo' : 'Resterend onderwijsuren-saldo'}">${sign}${saldo.toFixed(0)}u</span>
+                </span>
+            </button>
+        `;
+    }).join('');
+}
+
+function renderQaImpactStripHtml(previewDocentId = null) {
+    if (quickAssignState.type !== 'lesson') return '';
+    const filtered = getFilteredQuickAssignDocenten();
+    const targetDocent = previewDocentId
+        ? getStateIndex().docentById.get(previewDocentId)
+        : (filtered[quickAssignState.highlightedIndex] || filtered[0]);
+    if (!targetDocent) return '';
+
+    const idx = getStateIndex();
+    const hrs = idx.docentStatsById.get(targetDocent.id);
+    const vak = idx.vakById.get(quickAssignState.vakId);
+    if (!hrs || !vak) return '';
+
+    const { klas, periodeKey, mode, slots, activeSlotIndex, applyToEmptyPeriods } = quickAssignState;
+    const isOW = periodeKey.startsWith('OW');
+    const info = getLessonAssignments(vak.id, klas, periodeKey);
+
+    // Calculate net delta units for this docent in the active period
+    const existingUnitsForDocent = info.byDocent.find(b => b.docentId === targetDocent.id)?.count || 0;
+    let deltaUnitsCurrent = 0;
+    if (mode === 'single') {
+        deltaUnitsCurrent = info.total - existingUnitsForDocent;
+    } else {
+        const curSlot = slots[activeSlotIndex];
+        if (curSlot) {
+            deltaUnitsCurrent = (curSlot.docentId === targetDocent.id) ? 0 : curSlot.count;
+        }
+    }
+
+    // Track weekly hour deltas per period + total VZNZ onderwijs delta
+    const deltaBasisKlok = { 1: 0, 2: 0, 3: 0, 4: 0 };
+    let deltaOwKlok = 0;
+    let deltaOnderwijs = 0;
+
+    if (isOW) {
+        deltaOwKlok = deltaUnitsCurrent * 0.5;
+        deltaOnderwijs += calcLessonImpactHours(vak, periodeKey, Math.max(0, deltaUnitsCurrent))
+            - (deltaUnitsCurrent < 0 ? calcLessonImpactHours(vak, periodeKey, -deltaUnitsCurrent) : 0);
+    } else {
+        const pNum = parseInt(periodeKey.replace('P', ''), 10);
+        deltaBasisKlok[pNum] = deltaUnitsCurrent * 0.5;
+        deltaOnderwijs += (deltaUnitsCurrent >= 0 ? 1 : -1) * calcLessonImpactHours(vak, periodeKey, Math.abs(deltaUnitsCurrent));
+
+        if (applyToEmptyPeriods && mode === 'single') {
+            for (let p = 1; p <= 4; p++) {
+                if (p === pNum) continue;
+                const pUnits = vak.periodes?.[p] || 0;
+                if (pUnits <= 0) continue;
+                const pInfo = getLessonAssignments(vak.id, klas, `P${p}`);
+                if (pInfo.assignedCount === 0) {
+                    deltaBasisKlok[p] = pUnits * 0.5;
+                    deltaOnderwijs += calcLessonImpactHours(vak, `P${p}`, pUnits);
+                }
+            }
+        }
+    }
+
+    const oldSaldo = hrs.onderwijsVerschil;
+    const newSaldo = oldSaldo - deltaOnderwijs;
+    const newSign = newSaldo >= 0 ? '+' : '';
+    const newCls = newSaldo >= 0 ? 'pos' : 'neg';
+
+    let periodParts = '';
+    if (isOW) {
+        const owNum = parseInt(periodeKey.substring(2), 10);
+        const curOw = hrs.owKlokuren?.[owNum] || 0;
+        const nextOw = Math.max(0, curOw + deltaOwKlok);
+        periodParts = deltaOwKlok !== 0
+            ? `<span class="qa-imp-p changed">${periodeKey}: ${curOw.toFixed(1)}→<strong>${nextOw.toFixed(1)}u</strong></span>`
+            : `<span class="qa-imp-p active">${periodeKey}: <strong>${curOw.toFixed(1)}u</strong></span>`;
+    } else {
+        const activeP = parseInt(periodeKey.replace('P', ''), 10);
+        periodParts = [1, 2, 3, 4].map(p => {
+            const cur = hrs.basisKlokuren?.[p] || 0;
+            const d = deltaBasisKlok[p] || 0;
+            const next = Math.max(0, cur + d);
+            if (d !== 0) {
+                return `<span class="qa-imp-p changed">P${p}: ${cur.toFixed(1)}→<strong>${next.toFixed(1)}u</strong></span>`;
+            }
+            return `<span class="qa-imp-p ${p === activeP ? 'active' : ''}">P${p}: ${cur.toFixed(1)}u</span>`;
+        }).join('');
+    }
+
+    const saldoPart = Math.abs(deltaOnderwijs) >= 0.05
+        ? `<span class="qa-imp-saldo ${newCls}">Saldo: ${oldSaldo >= 0 ? '+' : ''}${oldSaldo.toFixed(0)}→<strong>${newSign}${newSaldo.toFixed(0)}u</strong></span>`
+        : `<span class="qa-imp-saldo ${newCls}">Saldo: <strong>${newSign}${newSaldo.toFixed(0)}u</strong></span>`;
+
+    return `
+        <div class="qa-impact-inner">
+            <span class="qa-imp-name">🧾 ${escapeHtml(targetDocent.naam)}</span>
+            <div class="qa-imp-periods">${periodParts}</div>
+            ${saldoPart}
+        </div>
+    `;
+}
+
+function qaHoverChip(idx, docentId) {
+    quickAssignState.highlightedIndex = idx;
+    const listEl = document.getElementById('qa-docent-list');
+    if (listEl) {
+        const chips = listEl.querySelectorAll('.qa-docent-chip');
+        chips.forEach((chip, i) => chip.classList.toggle('highlighted', i === idx));
+    }
+    const strip = document.getElementById('qa-impact-strip');
+    if (strip && quickAssignState.type === 'lesson') {
+        strip.innerHTML = renderQaImpactStripHtml(docentId);
+    }
+}
+window.qaHoverChip = qaHoverChip;
+
+function renderTaskQuickAssignContent(popover) {
+    const taak = state.taken.find(t => t.id === quickAssignState.taakId);
+    if (!taak) {
+        closeQuickAssignPopover();
+        return;
+    }
+
+    const totaalUren = Object.values(taak.urenPerPeriode || {}).reduce((a, b) => a + b, 0);
+    const assignedIds = state.docentTaken.filter(dt => dt.taakId === taak.id).map(dt => dt.docentId);
+    const assignedDocenten = assignedIds.map(id => state.docenten.find(d => d.id === id)).filter(Boolean);
+
+    let constraintBadge = 'Vrij aantal';
+    let statusCls = '';
+    if (taak.exactDocenten) {
+        constraintBadge = `${assignedDocenten.length} / exact ${taak.exactDocenten}`;
+        statusCls = assignedDocenten.length === taak.exactDocenten ? 'ok' : 'warn';
+    } else if (taak.maxDocenten) {
+        constraintBadge = `${assignedDocenten.length} / max ${taak.maxDocenten}`;
+        statusCls = assignedDocenten.length > taak.maxDocenten ? 'warn' : (assignedDocenten.length > 0 ? 'ok' : '');
+    } else if (assignedDocenten.length > 0) {
+        constraintBadge = `${assignedDocenten.length} gekoppeld`;
+        statusCls = 'ok';
+    }
+
+    const assignedPillsHtml = assignedDocenten.length > 0
+        ? assignedDocenten.map(d => `
+            <span class="qa-assigned-tag">
+                ${escapeHtml(d.naam)}
+                <button type="button" onclick="qaPickDocent('${d.id}')" title="Verwijderen">×</button>
+            </span>
+        `).join('')
+        : '<span class="qa-empty-inline">Nog niemand gekoppeld</span>';
+
+    popover.innerHTML = `
+        <div class="qa-header" style="border-left: 4px solid ${taak.kleur || '#6366f1'}">
+            <div class="qa-header-info">
+                <div class="qa-title">
+                    <span>${escapeHtml(taak.naam)}</span>
+                    <span class="qa-badge-split ${statusCls}">${constraintBadge}</span>
+                </div>
+                <div class="qa-subtitle">
+                    ⏱️ ${totaalUren.toFixed(1)}u totaal${taak.naarRato ? ' (naar rato)' : ''} • P1:${(taak.urenPerPeriode?.[1] || 0).toFixed(1)} P2:${(taak.urenPerPeriode?.[2] || 0).toFixed(1)} P3:${(taak.urenPerPeriode?.[3] || 0).toFixed(1)} P4:${(taak.urenPerPeriode?.[4] || 0).toFixed(1)}
+                </div>
+            </div>
+            <button type="button" class="qa-close" onclick="closeQuickAssignPopover()" title="Sluiten (Esc)">×</button>
+        </div>
+
+        <div class="qa-task-assigned-bar">
+            ${assignedPillsHtml}
+        </div>
+
+        <div class="qa-picker-section">
+            <div class="qa-picker-hint">Klik teamleden aan/uit (saldo = resterende taakuren):</div>
+            <input type="text" id="qa-search-input" class="qa-search-input"
+                   placeholder="🔎 Typ afkorting + Enter om aan/uit te zetten..."
+                   value="${escapeHtml(quickAssignState.searchQuery)}"
+                   autocomplete="off"
+                   oninput="qaHandleSearchInput(this.value)"
+                   onkeydown="qaHandleSearchKeydown(event)">
+            <div id="qa-docent-list" class="qa-docent-list">
+                ${renderQuickAssignDocentChipsHtml()}
+            </div>
+        </div>
+
+        <div class="qa-footer">
+            <button type="button" class="qa-btn-clear" onclick="qaClearTask()" ${assignedDocenten.length === 0 ? 'disabled' : ''}>
+                🗑️ Wis taak
+            </button>
+            <button type="button" class="qa-btn-done" onclick="closeQuickAssignPopover()">✓ Klaar</button>
+        </div>
+    `;
+}
+
+// ---- POPOVER INTERACTION HANDLERS ----
+
+function qaHandleSearchInput(val) {
+    quickAssignState.searchQuery = val;
+    quickAssignState.highlightedIndex = 0;
+    const listEl = document.getElementById('qa-docent-list');
+    if (listEl) {
+        listEl.innerHTML = renderQuickAssignDocentChipsHtml();
+    }
+    const strip = document.getElementById('qa-impact-strip');
+    if (strip && quickAssignState.type === 'lesson') {
+        strip.innerHTML = renderQaImpactStripHtml();
+    }
+}
+window.qaHandleSearchInput = qaHandleSearchInput;
+
+function qaHandleSearchKeydown(event) {
+    const filtered = getFilteredQuickAssignDocenten();
+    if (event.key === 'Escape') {
+        event.preventDefault();
+        closeQuickAssignPopover();
+        return;
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        if (filtered.length > 0) {
+            const step = event.key === 'ArrowDown' ? 1 : -1;
+            quickAssignState.highlightedIndex = (quickAssignState.highlightedIndex + step + filtered.length) % filtered.length;
+            const listEl = document.getElementById('qa-docent-list');
+            if (listEl) {
+                const chips = listEl.querySelectorAll('.qa-docent-chip');
+                chips.forEach((chip, i) => {
+                    const isHit = i === quickAssignState.highlightedIndex;
+                    chip.classList.toggle('highlighted', isHit);
+                    if (isHit) chip.scrollIntoView({ block: 'nearest' });
+                });
+            }
+            const strip = document.getElementById('qa-impact-strip');
+            if (strip && quickAssignState.type === 'lesson') {
+                strip.innerHTML = renderQaImpactStripHtml(filtered[quickAssignState.highlightedIndex]?.id);
+            }
+        }
+        return;
+    }
+    if (event.key === 'Enter') {
+        event.preventDefault();
+        const target = filtered[quickAssignState.highlightedIndex] || filtered[0];
+        if (target) {
+            qaPickDocent(target.id);
+        }
+    }
+}
+window.qaHandleSearchKeydown = qaHandleSearchKeydown;
+
+function qaSetSingleMode() {
+    const vak = state.vakken.find(v => v.id === quickAssignState.vakId);
+    const total = getVakUnitCount(vak, quickAssignState.periodeKey);
+    quickAssignState.mode = 'single';
+    const firstAssigned = quickAssignState.slots.find(s => s.docentId)?.docentId || null;
+    quickAssignState.slots = [{ docentId: firstAssigned, count: total }];
+    quickAssignState.activeSlotIndex = 0;
+    renderQuickAssignPopover(false);
+}
+window.qaSetSingleMode = qaSetSingleMode;
+
+function qaApplySplitPreset(counts) {
+    const prevDocents = quickAssignState.slots.map(s => s.docentId).filter(Boolean);
+    quickAssignState.mode = 'split';
+    quickAssignState.slots = counts.map((cnt, idx) => ({
+        docentId: prevDocents[idx] || null,
+        count: cnt
+    }));
+    // Focus first unassigned slot (or slot 0 if all already assigned)
+    const firstEmpty = quickAssignState.slots.findIndex(s => !s.docentId);
+    quickAssignState.activeSlotIndex = firstEmpty >= 0 ? firstEmpty : 0;
+    quickAssignState.searchQuery = '';
+    qaCommitSplitSlots();
+    renderQuickAssignPopover(false);
+}
+window.qaApplySplitPreset = qaApplySplitPreset;
+
+function qaStartCustomSplit() {
+    const vak = state.vakken.find(v => v.id === quickAssignState.vakId);
+    const total = getVakUnitCount(vak, quickAssignState.periodeKey);
+    if (quickAssignState.mode !== 'split') {
+        const half1 = Math.ceil(total / 2);
+        const half2 = Math.max(1, total - half1);
+        qaApplySplitPreset([half1, half2]);
+        return;
+    }
+    // Already in split mode: add another slot by borrowing 1 from largest slot if full
+    const used = quickAssignState.slots.reduce((s, x) => s + x.count, 0);
+    if (used < total) {
+        qaAddSlotForRemaining();
+    } else {
+        // Find largest slot > 1 and take 1 unit
+        let maxIdx = -1;
+        let maxVal = 1;
+        quickAssignState.slots.forEach((s, i) => {
+            if (s.count > maxVal) {
+                maxVal = s.count;
+                maxIdx = i;
+            }
+        });
+        if (maxIdx >= 0) {
+            quickAssignState.slots[maxIdx].count -= 1;
+            quickAssignState.slots.push({ docentId: null, count: 1 });
+            quickAssignState.activeSlotIndex = quickAssignState.slots.length - 1;
+            qaCommitSplitSlots();
+            renderQuickAssignPopover(false);
+        }
+    }
+}
+window.qaStartCustomSplit = qaStartCustomSplit;
+
+function qaSelectSlot(idx) {
+    quickAssignState.activeSlotIndex = idx;
+    quickAssignState.searchQuery = '';
+    renderQuickAssignPopover(false);
+}
+window.qaSelectSlot = qaSelectSlot;
+
+function qaAdjustSlotCount(idx, delta) {
+    const vak = state.vakken.find(v => v.id === quickAssignState.vakId);
+    const total = getVakUnitCount(vak, quickAssignState.periodeKey);
+    const slot = quickAssignState.slots[idx];
+    if (!slot) return;
+
+    if (delta < 0) {
+        if (slot.count <= 1) return;
+        slot.count -= 1;
+    } else {
+        const used = quickAssignState.slots.reduce((s, x) => s + x.count, 0);
+        if (used < total) {
+            slot.count += 1;
+        } else {
+            // Smart rebalance: borrow 1 from another slot with count > 1
+            let donorIdx = -1;
+            for (let i = quickAssignState.slots.length - 1; i >= 0; i--) {
+                if (i !== idx && quickAssignState.slots[i].count > 1) {
+                    donorIdx = i;
+                    break;
+                }
+            }
+            if (donorIdx >= 0) {
+                quickAssignState.slots[donorIdx].count -= 1;
+                slot.count += 1;
+            } else {
+                return;
+            }
+        }
+    }
+    qaCommitSplitSlots();
+    renderQuickAssignPopover(false);
+}
+window.qaAdjustSlotCount = qaAdjustSlotCount;
+
+function qaRemoveSlot(idx) {
+    if (quickAssignState.slots.length <= 1) return;
+    quickAssignState.slots.splice(idx, 1);
+    if (quickAssignState.activeSlotIndex >= quickAssignState.slots.length) {
+        quickAssignState.activeSlotIndex = quickAssignState.slots.length - 1;
+    }
+    qaCommitSplitSlots();
+    renderQuickAssignPopover(false);
+}
+window.qaRemoveSlot = qaRemoveSlot;
+
+function qaAddSlotForRemaining() {
+    const vak = state.vakken.find(v => v.id === quickAssignState.vakId);
+    const total = getVakUnitCount(vak, quickAssignState.periodeKey);
+    const used = quickAssignState.slots.reduce((s, x) => s + x.count, 0);
+    const rem = total - used;
+    if (rem <= 0) return;
+    quickAssignState.slots.push({ docentId: null, count: rem });
+    quickAssignState.activeSlotIndex = quickAssignState.slots.length - 1;
+    renderQuickAssignPopover(false);
+}
+window.qaAddSlotForRemaining = qaAddSlotForRemaining;
+
+function qaCommitSplitSlots() {
+    const valid = quickAssignState.slots.filter(s => s.docentId && s.count > 0);
+    const { vakId, klas, periodeKey } = quickAssignState;
+    const vak = getStateIndex().vakById.get(vakId);
+    pushUndoSnapshot(`Splitsing ${vak?.naam || ''} (${klas} ${periodeKey})`);
+    applyLessonDistribution(vakId, klas, periodeKey, valid);
+    refreshAfterQuickAssign([{ vakId, klas, periodeKey }]);
+}
+
+function qaToggleApplyEmptyPeriods(checked) {
+    quickAssignState.applyToEmptyPeriods = !!checked;
+    const strip = document.getElementById('qa-impact-strip');
+    if (strip && quickAssignState.type === 'lesson') {
+        strip.innerHTML = renderQaImpactStripHtml();
+    }
+}
+window.qaToggleApplyEmptyPeriods = qaToggleApplyEmptyPeriods;
+
+function qaCopyToOtherPeriods() {
+    const { vakId, klas, periodeKey } = quickAssignState;
+    const vak = state.vakken.find(v => v.id === vakId);
+    if (!vak || !periodeKey.startsWith('P')) return;
+
+    // Check if any other period already has assignments
+    const otherPeriods = [1, 2, 3, 4].filter(p => `P${p}` !== periodeKey && (vak.periodes?.[p] || 0) > 0);
+    const filledOthers = otherPeriods.filter(p => getLessonAssignments(vakId, klas, `P${p}`).assignedCount > 0);
+
+    let overwrite = false;
+    if (filledOthers.length > 0 && filledOthers.length === otherPeriods.length) {
+        if (!confirm(`Alle andere periodes van ${vak.naam} (${klas}) zijn al ingevuld. Wil je ze overschrijven met deze verdeling?`)) {
+            return;
+        }
+        overwrite = true;
+    } else if (filledOthers.length > 0) {
+        overwrite = confirm(`Sommige andere periodes (${filledOthers.map(p => 'P' + p).join(', ')}) zijn al ingevuld.\n\nOK = alles overschrijven\nAnnuleren = alleen lege periodes invullen`);
+    }
+
+    const preSnap = captureUndoSnapshot();
+    const copied = copyLessonDistributionAcrossPeriods(vakId, klas, periodeKey, overwrite);
+    const changed = (copied || []).map(pKey => ({ vakId, klas, periodeKey: pKey }));
+    if (copied.length > 0) {
+        pushUndoSnapshot(`Kopieer ${vak.naam} (${klas}) → ${copied.join(', ')}`, preSnap);
+    }
+    refreshAfterQuickAssign(changed);
+    if (copied.length > 0) {
+        showToast(`✓ Verdeling gekopieerd naar ${copied.join(', ')}`, { undoable: true });
+    } else {
+        showToast('Geen andere periodes om te kopiëren');
+    }
+}
+window.qaCopyToOtherPeriods = qaCopyToOtherPeriods;
+
+function qaPickDocent(docentId) {
+    if (quickAssignState.type === 'task') {
+        const taak = state.taken.find(t => t.id === quickAssignState.taakId);
+        if (!taak || taak.voorIedereen) return;
+        pushUndoSnapshot(`Taak ${taak.naam}`);
+        const idx = state.docentTaken.findIndex(dt => dt.docentId === docentId && dt.taakId === taak.id);
+        if (idx >= 0) {
+            state.docentTaken.splice(idx, 1);
+        } else {
+            state.docentTaken.push({
+                docentId,
+                taakId: taak.id,
+                periodes: { ...(taak.urenPerPeriode || { 1: 0, 2: 0, 3: 0, 4: 0 }) }
+            });
+            recordRecentDocent(docentId);
+        }
+        quickAssignState.searchQuery = '';
+        refreshAfterQuickAssign();
+        renderQuickAssignPopover(false);
+        return;
+    }
+
+    // Lesson assignment
+    const { vakId, klas, periodeKey, mode, slots, activeSlotIndex, applyToEmptyPeriods } = quickAssignState;
+    const vak = state.vakken.find(v => v.id === vakId);
+    const total = getVakUnitCount(vak, periodeKey);
+    const docent = state.docenten.find(d => d.id === docentId);
+
+    if (mode === 'single') {
+        pushUndoSnapshot(`${vak.naam} (${klas} ${periodeKey}) → ${docent?.naam || ''}`);
+        applyLessonDistribution(vakId, klas, periodeKey, [{ docentId, count: total }]);
+        const changed = [{ vakId, klas, periodeKey }];
+        let extraMsg = '';
+        if (applyToEmptyPeriods && periodeKey.startsWith('P')) {
+            const copied = copyLessonDistributionAcrossPeriods(vakId, klas, periodeKey, false);
+            if (copied.length > 0) {
+                extraMsg = ` (+ ${copied.join(', ')})`;
+                copied.forEach(pKey => changed.push({ vakId, klas, periodeKey: pKey }));
+            }
+        }
+        refreshAfterQuickAssign(changed);
+        closeQuickAssignPopover();
+        showToast(`✓ ${vak.naam} (${klas} ${periodeKey}) → ${docent?.naam || ''}${extraMsg}`, { undoable: true });
+        return;
+    }
+
+    // Split mode: assign to active slot (merge if docent already in another slot)
+    const duplicateIdx = slots.findIndex((s, i) => i !== activeSlotIndex && s.docentId === docentId);
+    if (duplicateIdx >= 0) {
+        slots[duplicateIdx].count += slots[activeSlotIndex].count;
+        slots.splice(activeSlotIndex, 1);
+    } else {
+        slots[activeSlotIndex].docentId = docentId;
+    }
+
+    qaCommitSplitSlots();
+    quickAssignState.searchQuery = '';
+    quickAssignState.highlightedIndex = 0;
+
+    // Auto-advance to next empty slot!
+    const nextEmpty = slots.findIndex(s => !s.docentId);
+    if (nextEmpty >= 0) {
+        quickAssignState.activeSlotIndex = nextEmpty;
+        renderQuickAssignPopover(false);
+    } else {
+        // All slots assigned!
+        if (applyToEmptyPeriods && periodeKey.startsWith('P')) {
+            const copied = copyLessonDistributionAcrossPeriods(vakId, klas, periodeKey, false);
+            if (copied.length > 0) {
+                refreshAfterQuickAssign(copied.map(pKey => ({ vakId, klas, periodeKey: pKey })));
+                showToast(`✓ Splitsing ook gekopieerd naar ${copied.join(', ')}`);
+            }
+        }
+        renderQuickAssignPopover(false);
+    }
+}
+window.qaPickDocent = qaPickDocent;
+
+function qaClearLesson() {
+    const { vakId, klas, periodeKey } = quickAssignState;
+    const vak = getStateIndex().vakById.get(vakId);
+    pushUndoSnapshot(`Wis ${vak?.naam || 'les'} (${klas} ${periodeKey})`);
+    applyLessonDistribution(vakId, klas, periodeKey, []);
+    refreshAfterQuickAssign([{ vakId, klas, periodeKey }]);
+    closeQuickAssignPopover();
+    showToast('Les vrijgegeven', { undoable: true });
+}
+window.qaClearLesson = qaClearLesson;
+
+function qaClearTask() {
+    const taakId = quickAssignState.taakId;
+    const taak = state.taken.find(t => t.id === taakId);
+    pushUndoSnapshot(`Wis taak ${taak?.naam || ''}`);
+    state.docentTaken = state.docentTaken.filter(dt => dt.taakId !== taakId);
+    refreshAfterQuickAssign();
+    renderQuickAssignPopover(false);
+    showToast('Taak vrijgegeven', { undoable: true });
+}
+window.qaClearTask = qaClearTask;
+
+function initQuickAssignGlobalListeners() {
+    // Close popover when clicking outside (allow interacting with Urenbonnetje without dismissing popover)
+    document.addEventListener('click', (e) => {
+        if (!quickAssignState.isOpen) return;
+        const popover = document.getElementById('quick-assign-popover');
+        const bonnetje = document.getElementById('urenbonnetje-widget');
+        if (bonnetje && bonnetje.contains(e.target)) return;
+        if (popover && !popover.contains(e.target)) {
+            closeQuickAssignPopover();
+        }
+    });
+
+    // Click-and-drag brush painting ("vegen")
+    document.addEventListener('mousedown', startBrushDrag);
+    document.addEventListener('mousemove', continueBrushDrag);
+    document.addEventListener('mouseup', finishBrushDrag);
+    window.addEventListener('blur', finishBrushDrag);
+
+    // Global keyboard shortcuts: Escape & Ctrl+Z (Undo)
+    document.addEventListener('keydown', (e) => {
+        if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z') {
+            const tag = (document.activeElement?.tagName || '').toLowerCase();
+            if (tag === 'input' || tag === 'textarea' || tag === 'select' || document.activeElement?.isContentEditable) {
+                return;
+            }
+            const activeView = document.querySelector('.view.active')?.id;
+            if (activeView === 'view-klassen' || activeView === 'view-dashboard' || activeView === 'view-taken') {
+                if (assignmentUndoStack.length > 0) {
+                    e.preventDefault();
+                    undoLastAssignment();
+                }
+            }
+            return;
+        }
+        if (e.key === 'Escape') {
+            if (brushDragState.active) {
+                finishBrushDrag();
+            } else if (quickAssignState.isOpen) {
+                closeQuickAssignPopover();
+            } else if (quickAssignState.brushDocentId) {
+                clearBrushMode();
+            } else if (urenbonnetjeState.highlightDocent) {
+                toggleUrenbonnetjeHighlight();
+            }
+        }
+    });
+
+    // Reposition or close on window resize
+    window.addEventListener('resize', () => {
+        if (quickAssignState.isOpen && quickAssignState.anchorEl) {
+            positionQuickAssignPopover(quickAssignState.anchorEl);
+        }
+    });
+}
+
+// ============================================
+// LIVE URENBONNETJE WIDGET (Lessen & Dashboard)
+// ============================================
+
+let urenbonnetjeState = {
+    docentId: null,
+    pinned: false,
+    collapsed: false,
+    showPerKlas: true,
+    highlightDocent: false,
+    activePeriodeKey: null
+};
+
+function isUrenbonnetjeContextActive() {
+    const activeView = document.querySelector('.view.active')?.id;
+    if (activeView === 'view-klassen') return true;
+    if (activeView === 'view-dashboard' && dashboardState.currentNiveau === 1) return true;
+    return false;
+}
+
+function autoFocusUrenbonnetje(docentId, periodeKey = null) {
+    if (periodeKey) urenbonnetjeState.activePeriodeKey = periodeKey;
+    if (!docentId) return;
+    if (!urenbonnetjeState.pinned) {
+        urenbonnetjeState.docentId = docentId;
+    }
+}
+
+function openUrenbonnetjeForDocent(docentId, periodeKey = null) {
+    if (periodeKey) urenbonnetjeState.activePeriodeKey = periodeKey;
+    if (docentId) urenbonnetjeState.docentId = docentId;
+    urenbonnetjeState.collapsed = false;
+    renderUrenbonnetje();
+    updateAllBrushBars();
+}
+window.openUrenbonnetjeForDocent = openUrenbonnetjeForDocent;
+
+function selectUrenbonnetjeDocent(docentId) {
+    urenbonnetjeState.docentId = docentId || null;
+    renderUrenbonnetje();
+}
+window.selectUrenbonnetjeDocent = selectUrenbonnetjeDocent;
+
+function toggleUrenbonnetjeCollapsed() {
+    urenbonnetjeState.collapsed = !urenbonnetjeState.collapsed;
+    renderUrenbonnetje();
+    updateAllBrushBars();
+}
+window.toggleUrenbonnetjeCollapsed = toggleUrenbonnetjeCollapsed;
+
+function toggleUrenbonnetjePin() {
+    urenbonnetjeState.pinned = !urenbonnetjeState.pinned;
+    renderUrenbonnetje();
+}
+window.toggleUrenbonnetjePin = toggleUrenbonnetjePin;
+
+function toggleUrenbonnetjePerKlas() {
+    urenbonnetjeState.showPerKlas = !urenbonnetjeState.showPerKlas;
+    renderUrenbonnetje();
+}
+window.toggleUrenbonnetjePerKlas = toggleUrenbonnetjePerKlas;
+
+function toggleUrenbonnetjeHighlight() {
+    urenbonnetjeState.highlightDocent = !urenbonnetjeState.highlightDocent;
+    applyDocentHighlightToDOM();
+    renderUrenbonnetje();
+}
+window.toggleUrenbonnetjeHighlight = toggleUrenbonnetjeHighlight;
+
+function applyDocentHighlightToDOM() {
+    const shouldHighlight = urenbonnetjeState.highlightDocent && !!urenbonnetjeState.docentId && isUrenbonnetjeContextActive();
+    document.body.classList.toggle('docent-highlight-active', shouldHighlight);
+    const activeView = document.querySelector('.view.active');
+    if (!activeView) return;
+
+    const targetId = urenbonnetjeState.docentId;
+    const units = activeView.querySelectorAll('.klas-unit-box, .lessen-eenheid');
+    if (!shouldHighlight) {
+        units.forEach(el => el.classList.remove('docent-highlight-match'));
+        return;
+    }
+    units.forEach(el => {
+        el.classList.toggle('docent-highlight-match', el.dataset.docentId === targetId);
+    });
+}
+
+function renderUrenbonnetje() {
+    const widget = document.getElementById('urenbonnetje-widget');
+    if (!widget) return;
+
+    if (!isUrenbonnetjeContextActive() || state.docenten.length === 0) {
+        widget.style.display = 'none';
+        document.body.classList.remove('docent-highlight-active');
+        return;
+    }
+
+    const idx = getStateIndex();
+    const sorted = sortDocenten(state.docenten);
+
+    // Ensure valid docentId
+    if (!urenbonnetjeState.docentId || !idx.docentById.has(urenbonnetjeState.docentId)) {
+        urenbonnetjeState.docentId =
+            (quickAssignState.brushDocentId && idx.docentById.has(quickAssignState.brushDocentId) ? quickAssignState.brushDocentId : null)
+            || (quickAssignState.recentDocentIds.find(id => idx.docentById.has(id)))
+            || sorted[0]?.id
+            || null;
+    }
+
+    const docent = urenbonnetjeState.docentId ? idx.docentById.get(urenbonnetjeState.docentId) : null;
+    const stats = docent ? idx.docentStatsById.get(docent.id) : null;
+    if (!docent || !stats) {
+        widget.style.display = 'none';
+        return;
+    }
+
+    widget.style.display = 'block';
+    const b = stats.basisKlokuren;
+    const ow = stats.owKlokuren;
+    const gemWk = (b[1] + b[2] + b[3] + b[4]) / 4;
+    const saldo = stats.onderwijsVerschil;
+    const saldoSign = saldo >= 0 ? '+' : '';
+    const saldoCls = saldo >= 0 ? 'pos' : 'neg';
+    const fillPct = stats.onderwijsBeschikbaar > 0
+        ? Math.min(130, Math.round((stats.onderwijsGeselecteerd / stats.onderwijsBeschikbaar) * 100))
+        : 0;
+    const barCls = fillPct > 102 ? 'over' : (fillPct >= 90 ? 'near' : 'ok');
+
+    // Collapsed mode: sleek 1-line floating summary pill in bottom-right
+    if (urenbonnetjeState.collapsed) {
+        widget.className = 'urenbonnetje-widget is-collapsed';
+        widget.innerHTML = `
+            <button type="button" class="ub-pill-btn" onclick="toggleUrenbonnetjeCollapsed()" title="Klik om het volledige Urenbonnetje uit te klappen">
+                <span class="ub-pill-icon">🧾</span>
+                <strong class="ub-pill-name">${escapeHtml(docent.naam)}</strong>
+                <span class="ub-pill-periods">P1:<b>${b[1].toFixed(1)}</b> P2:<b>${b[2].toFixed(1)}</b> P3:<b>${b[3].toFixed(1)}</b> P4:<b>${b[4].toFixed(1)}</b>u/wk</span>
+                <span class="ub-pill-saldo ${saldoCls}">${saldoSign}${saldo.toFixed(0)}u</span>
+                <span class="ub-pill-expand">▴</span>
+            </button>
+        `;
+        applyDocentHighlightToDOM();
+        return;
+    }
+
+    widget.className = 'urenbonnetje-widget is-expanded';
+
+    const docentOptions = sorted.map(d => {
+        const s = idx.docentStatsById.get(d.id);
+        const diff = s ? s.onderwijsVerschil : 0;
+        const sg = diff >= 0 ? '+' : '';
+        return `<option value="${d.id}" ${d.id === docent.id ? 'selected' : ''}>${escapeHtml(d.naam)} (${sg}${diff.toFixed(0)}u)</option>`;
+    }).join('');
+
+    const activePKey = urenbonnetjeState.activePeriodeKey || '';
+    const periodCards = [1, 2, 3, 4].map(p => {
+        const ow1 = (p - 1) * 2 + 1;
+        const ow2 = (p - 1) * 2 + 2;
+        const val = b[p] || 0;
+        const isActiveP = activePKey === `P${p}` || activePKey === `OW${ow1}` || activePKey === `OW${ow2}`;
+        // Subtle warning tint if weekly load exceeds ~20u * nettoFTE
+        const highLoad = stats.nettoFTE > 0 && val > (20 * stats.nettoFTE + 0.01);
+        const ow1Val = ow[ow1] || 0;
+        const ow2Val = ow[ow2] || 0;
+        return `
+            <div class="ub-period-cell ${isActiveP ? 'is-active' : ''} ${highLoad ? 'is-high' : ''}">
+                <div class="ub-period-lbl">P${p}</div>
+                <div class="ub-period-val">${val.toFixed(1)}<small>u</small></div>
+                <div class="ub-period-ow">
+                    <span class="${activePKey === `OW${ow1}` ? 'ow-active' : ''}">OW${ow1}:${ow1Val.toFixed(1)}</span>
+                    <span class="${activePKey === `OW${ow2}` ? 'ow-active' : ''}">OW${ow2}:${ow2Val.toFixed(1)}</span>
+                </div>
+            </div>
+        `;
+    }).join('');
+
+    // Per-klas receipt rows
+    const klasNames = Object.keys(stats.perKlas || {}).sort((a, bName) => a.localeCompare(bName, 'nl'));
+    const totalOw = [1, 2, 3, 4, 5, 6, 7, 8].reduce((sum, n) => sum + (ow[n] || 0), 0);
+    const fmtCell = (v) => v > 0 ? v.toFixed(1) : '<span class="ub-zero">·</span>';
+
+    const klasRowsHtml = klasNames.length > 0
+        ? klasNames.map(k => {
+            const row = stats.perKlas[k];
+            return `
+                <div class="ub-klas-row">
+                    <span class="ub-klas-name">${escapeHtml(k)}</span>
+                    <span>${fmtCell(row.P1)}</span>
+                    <span>${fmtCell(row.P2)}</span>
+                    <span>${fmtCell(row.P3)}</span>
+                    <span>${fmtCell(row.P4)}</span>
+                    <span>${fmtCell(row.owTotaal)}</span>
+                </div>
+            `;
+        }).join('')
+        : '<div class="ub-klas-empty">Nog geen lessen gekoppeld</div>';
+
+    const isBrushOnThis = quickAssignState.brushDocentId === docent.id;
+
+    widget.innerHTML = `
+        <div class="ub-header">
+            <div class="ub-header-left">
+                <span class="ub-icon">🧾</span>
+                <select class="ub-docent-select" onchange="selectUrenbonnetjeDocent(this.value)" title="Kies teamlid voor het urenbonnetje">
+                    ${docentOptions}
+                </select>
+                <span class="ub-fte-badge" title="Netto FTE (${stats.brutoFTE.toFixed(2)} bruto − ${stats.inhouding.toFixed(2)} inhouding)">${stats.nettoFTE.toFixed(2)} FTE</span>
+            </div>
+            <div class="ub-header-actions">
+                <button type="button" class="ub-icon-btn ${urenbonnetjeState.pinned ? 'active' : ''}" onclick="toggleUrenbonnetjePin()" title="${urenbonnetjeState.pinned ? 'Vastgezet (klik om weer automatisch mee te laten bewegen)' : 'Vastzetten op dit teamlid'}">📌</button>
+                <button type="button" class="ub-icon-btn ${urenbonnetjeState.highlightDocent ? 'active' : ''}" onclick="toggleUrenbonnetjeHighlight()" title="Markeer alle lessen van ${escapeHtml(docent.naam)} op dit scherm">🔍</button>
+                <button type="button" class="ub-icon-btn" onclick="toggleUrenbonnetjeCollapsed()" title="Inklappen tot compacte balk">−</button>
+            </div>
+        </div>
+
+        <div class="ub-saldo-section">
+            <div class="ub-saldo-top">
+                <span class="ub-saldo-lbl">Onderwijs (75%): <strong>${stats.onderwijsGeselecteerd.toFixed(0)}u</strong> / ${stats.onderwijsBeschikbaar.toFixed(0)}u</span>
+                <span class="ub-saldo-val ${saldoCls}">${saldoSign}${saldo.toFixed(0)}u ${saldo >= 0 ? 'over' : 'tekort'}</span>
+            </div>
+            <div class="ub-progress-track">
+                <div class="ub-progress-fill ${barCls}" style="width: ${Math.min(100, fillPct)}%"></div>
+            </div>
+        </div>
+
+        <div class="ub-week-section">
+            <div class="ub-section-title">
+                <span>🕐 Lesuren per week <small>(klokuren)</small></span>
+                <span class="ub-gem-badge">Gem. ${gemWk.toFixed(1)}u/wk</span>
+            </div>
+            <div class="ub-periods-grid">
+                ${periodCards}
+            </div>
+        </div>
+
+        <div class="ub-klas-section">
+            <button type="button" class="ub-klas-toggle" onclick="toggleUrenbonnetjePerKlas()">
+                <span>${urenbonnetjeState.showPerKlas ? '▾' : '▸'} Per klas (${klasNames.length})</span>
+                <span class="ub-klas-toggle-hint">${urenbonnetjeState.showPerKlas ? 'verberg' : 'toon'}</span>
+            </button>
+            ${urenbonnetjeState.showPerKlas ? `
+                <div class="ub-klas-table">
+                    <div class="ub-klas-header">
+                        <span>Klas</span><span>P1</span><span>P2</span><span>P3</span><span>P4</span><span>OW</span>
+                    </div>
+                    <div class="ub-klas-body">
+                        ${klasRowsHtml}
+                    </div>
+                    <div class="ub-klas-total">
+                        <span>Totaal</span>
+                        <span>${b[1].toFixed(1)}</span>
+                        <span>${b[2].toFixed(1)}</span>
+                        <span>${b[3].toFixed(1)}</span>
+                        <span>${b[4].toFixed(1)}</span>
+                        <span>${totalOw.toFixed(1)}</span>
+                    </div>
+                </div>
+            ` : ''}
+        </div>
+
+        <div class="ub-footer">
+            <button type="button" class="ub-action-btn ${isBrushOnThis ? 'active' : ''}" onclick="setBrushDocent('${docent.id}')">
+                🖌️ ${isBrushOnThis ? 'Kwast actief' : 'Gebruik als kwast'}
+            </button>
+            <button type="button" class="ub-action-btn ${urenbonnetjeState.highlightDocent ? 'active' : ''}" onclick="toggleUrenbonnetjeHighlight()">
+                🔍 ${urenbonnetjeState.highlightDocent ? 'Markering aan' : 'Markeer lessen'}
+            </button>
+        </div>
+    `;
+
+    applyDocentHighlightToDOM();
+}
+window.renderUrenbonnetje = renderUrenbonnetje;
+
+// ============================================
+// KLASSEN VIEW (KLAS-GERICHT VERDELEN)
 // ============================================
 
 let klassenState = {
-    geselecteerdeDocent: null,
     geselecteerdLeerjaar: null,
     geselecteerdeKlas: null,
-    geselecteerdVak: null
+    geselecteerdVak: 'alle',
+    onlyOpen: false
 };
 
 function initKlassenView() {
-    const docentSelect = document.getElementById('klassen-docent');
     const leerjaarSelect = document.getElementById('klassen-leerjaar');
     const klasSelect = document.getElementById('klassen-klas');
     const vakSelect = document.getElementById('klassen-vak');
+    const onlyOpenCheck = document.getElementById('klassen-only-open');
 
-    docentSelect.addEventListener('change', () => {
-        klassenState.geselecteerdeDocent = docentSelect.value || null;
-        renderKlassenCurriculum();
-    });
-
-    leerjaarSelect.addEventListener('change', () => {
+    leerjaarSelect?.addEventListener('change', () => {
         klassenState.geselecteerdLeerjaar = leerjaarSelect.value || null;
-        klassenState.geselecteerdeKlas = 'alle'; // Default to all classes
-        klassenState.geselecteerdVak = 'alle'; // Default to all vakken
+        klassenState.geselecteerdeKlas = 'alle';
+        klassenState.geselecteerdVak = 'alle';
         updateKlassenKlasSelector();
         updateKlassenVakSelector();
         renderKlassenCurriculum();
     });
 
-    klasSelect.addEventListener('change', () => {
-        klassenState.geselecteerdeKlas = klasSelect.value || null;
+    klasSelect?.addEventListener('change', () => {
+        klassenState.geselecteerdeKlas = klasSelect.value || 'alle';
         renderKlassenCurriculum();
     });
 
-    vakSelect.addEventListener('change', () => {
+    vakSelect?.addEventListener('change', () => {
         klassenState.geselecteerdVak = vakSelect.value || 'alle';
+        renderKlassenCurriculum();
+    });
+
+    onlyOpenCheck?.addEventListener('change', () => {
+        klassenState.onlyOpen = !!onlyOpenCheck.checked;
         renderKlassenCurriculum();
     });
 }
 
 function renderKlassenView() {
-    updateKlassenDocentSelector();
     updateKlassenLeerjaarSelector();
+    updateKlassenKlasSelector();
     updateKlassenVakSelector();
+    updateAllBrushBars();
     renderKlassenCurriculum();
-}
-
-function updateKlassenDocentSelector() {
-    const selector = document.getElementById('klassen-docent');
-    const sortedDocenten = [...state.docenten].sort((a, b) => (a.naam || '').localeCompare(b.naam || ''));
-
-    // Auto-select current user if no selection yet
-    const currentDocentId = getCurrentUserDocentId();
-    if (!klassenState.geselecteerdeDocent && currentDocentId) {
-        klassenState.geselecteerdeDocent = currentDocentId;
-    }
-
-    // Build options without placeholder
-    selector.innerHTML = sortedDocenten.map(d =>
-        `<option value="${d.id}" ${klassenState.geselecteerdeDocent === d.id ? 'selected' : ''}>${escapeHtml(d.naam)}</option>`
-    ).join('');
-
-    // If still nothing selected and there are docenten, select first
-    if (!klassenState.geselecteerdeDocent && sortedDocenten.length > 0) {
-        klassenState.geselecteerdeDocent = sortedDocenten[0].id;
-        selector.value = sortedDocenten[0].id;
-    }
 }
 
 function updateKlassenLeerjaarSelector() {
     const selector = document.getElementById('klassen-leerjaar');
-    // Sort leerjaren alphabetically by naam
+    if (!selector) return;
+
     const sortedLeerjaren = [...state.leerjaren].sort((a, b) => a.naam.localeCompare(b.naam, 'nl'));
+
+    // Auto-select first leerjaar if none selected (or previous selection no longer exists)
+    if (sortedLeerjaren.length > 0 && (!klassenState.geselecteerdLeerjaar || !sortedLeerjaren.some(l => l.naam === klassenState.geselecteerdLeerjaar))) {
+        klassenState.geselecteerdLeerjaar = sortedLeerjaren[0].naam;
+        klassenState.geselecteerdeKlas = 'alle';
+    }
+
     selector.innerHTML = '<option value="">-- Selecteer leerjaar --</option>' +
         sortedLeerjaren.map(lj => `<option value="${escapeHtml(lj.naam)}" ${klassenState.geselecteerdLeerjaar === lj.naam ? 'selected' : ''}>${escapeHtml(lj.naam)}</option>`).join('');
 }
 
 function updateKlassenKlasSelector() {
     const selector = document.getElementById('klassen-klas');
+    if (!selector) return;
 
     if (!klassenState.geselecteerdLeerjaar) {
         selector.innerHTML = '<option value="">-- Selecteer eerst leerjaar --</option>';
@@ -4855,15 +7103,49 @@ function updateKlassenKlasSelector() {
     }
 
     selector.disabled = false;
-    // Add "Alle klassen" as first option
-    const currentValue = klassenState.geselecteerdeKlas || 'alle';
-    selector.innerHTML = '<option value="alle"' + (currentValue === 'alle' ? ' selected' : '') + '>Alle klassen</option>' +
-        leerjaar.klassen.map(k => `<option value="${k}" ${currentValue === k ? 'selected' : ''}>${k}</option>`).join('');
+    const leerjaarVakken = state.vakken.filter(v => v.leerjaar === leerjaar.naam);
 
-    // Auto-select "alle" if nothing selected yet
-    if (!klassenState.geselecteerdeKlas) {
+    if (!klassenState.geselecteerdeKlas || (klassenState.geselecteerdeKlas !== 'alle' && !leerjaar.klassen.includes(klassenState.geselecteerdeKlas))) {
         klassenState.geselecteerdeKlas = 'alle';
     }
+    const currentValue = klassenState.geselecteerdeKlas;
+
+    const classOptions = (leerjaar.klassen || []).map(k => {
+        const stats = calculateKlasProgressUnfiltered(k, leerjaarVakken);
+        const pct = stats.total > 0 ? Math.round((stats.selected / stats.total) * 100) : 0;
+        return `<option value="${escapeHtml(k)}" ${currentValue === k ? 'selected' : ''}>${escapeHtml(k)} (${pct}%)</option>`;
+    }).join('');
+
+    selector.innerHTML = `<option value="alle"${currentValue === 'alle' ? ' selected' : ''}>Alle klassen (${(leerjaar.klassen || []).length})</option>` + classOptions;
+}
+
+function calculateKlasProgressUnfiltered(klas, vakken) {
+    const toewMap = getStateIndex().toewijzingByBlokjeId;
+    let total = 0;
+    let selected = 0;
+    (vakken || []).forEach(vak => {
+        if (vak.klassen && !vak.klassen.includes(klas)) return;
+        for (let p = 1; p <= 4; p++) {
+            const c = vak.periodes?.[p] || 0;
+            for (let i = 1; i <= c; i++) {
+                total++;
+                if (toewMap.has(`${vak.id}-${klas}-P${p}-${i}`)) selected++;
+            }
+            const ow1 = (p - 1) * 2 + 1;
+            const ow2 = (p - 1) * 2 + 2;
+            const oc1 = vak.ontwikkelweken?.[ow1] || 0;
+            for (let i = 1; i <= oc1; i++) {
+                total++;
+                if (toewMap.has(`${vak.id}-${klas}-OW${ow1}-${i}`)) selected++;
+            }
+            const oc2 = vak.ontwikkelweken?.[ow2] || 0;
+            for (let i = 1; i <= oc2; i++) {
+                total++;
+                if (toewMap.has(`${vak.id}-${klas}-OW${ow2}-${i}`)) selected++;
+            }
+        }
+    });
+    return { total, selected };
 }
 
 function updateKlassenVakSelector() {
@@ -4876,43 +7158,45 @@ function updateKlassenVakSelector() {
         return;
     }
 
-    // Get vakken for selected leerjaar
     const leerjaarVakken = state.vakken
         .filter(v => v.leerjaar === klassenState.geselecteerdLeerjaar)
         .map(v => v.naam);
 
-    // Remove duplicates and sort
     const uniqueVakken = [...new Set(leerjaarVakken)].sort((a, b) => a.localeCompare(b, 'nl'));
 
     const currentValue = klassenState.geselecteerdVak || 'alle';
     selector.disabled = false;
     selector.innerHTML = '<option value="alle"' + (currentValue === 'alle' ? ' selected' : '') + '>Alle vakken</option>' +
-        uniqueVakken.map(v => `<option value="${v}" ${currentValue === v ? 'selected' : ''}>${v}</option>`).join('');
+        uniqueVakken.map(v => `<option value="${escapeHtml(v)}" ${currentValue === v ? 'selected' : ''}>${escapeHtml(v)}</option>`).join('');
 }
 
 function renderKlassenCurriculum() {
     const container = document.getElementById('klassen-curriculum-grid');
     const titel = document.getElementById('klassen-klas-titel');
     const leerjaarTitel = document.getElementById('klassen-leerjaar-titel');
+    if (!container) return;
 
-    // 'alle' is now a valid value for geselecteerdeKlas
-    if (!klassenState.geselecteerdeDocent || !klassenState.geselecteerdLeerjaar || !klassenState.geselecteerdeKlas) {
-        container.innerHTML = '<p class="empty-state">Selecteer een teamlid, leerjaar en klas om het curriculum te zien</p>';
-        titel.textContent = '';
-        leerjaarTitel.textContent = '';
+    // Keep class dropdown percentages fresh
+    updateKlassenKlasSelector();
+
+    if (!klassenState.geselecteerdLeerjaar) {
+        container.innerHTML = '<p class="empty-state">Selecteer een leerjaar om lessen per klas te verdelen</p>';
+        if (titel) titel.textContent = '';
+        if (leerjaarTitel) leerjaarTitel.textContent = '';
         return;
     }
 
-    // Determine which classes to show
     const leerjaar = state.leerjaren.find(l => l.naam === klassenState.geselecteerdLeerjaar);
-    const klassenToShow = klassenState.geselecteerdeKlas === 'alle'
-        ? (leerjaar?.klassen || [])
+    if (!leerjaar) {
+        container.innerHTML = '<p class="empty-state">Leerjaar niet gevonden</p>';
+        return;
+    }
+
+    const klassenToShow = (!klassenState.geselecteerdeKlas || klassenState.geselecteerdeKlas === 'alle')
+        ? (leerjaar.klassen || [])
         : [klassenState.geselecteerdeKlas];
 
-    // Get vakken for this leerjaar, split by type
     let alleVakken = state.vakken.filter(v => v.leerjaar === klassenState.geselecteerdLeerjaar);
-
-    // Apply vak filter
     if (klassenState.geselecteerdVak && klassenState.geselecteerdVak !== 'alle') {
         alleVakken = alleVakken.filter(v => v.naam === klassenState.geselecteerdVak);
     }
@@ -4920,524 +7204,209 @@ function renderKlassenCurriculum() {
     const basisVakken = alleVakken.filter(v => v.type !== 'ontwikkelweken' && v.periodes);
     const owVakken = alleVakken.filter(v => v.type === 'ontwikkelweken' && v.ontwikkelweken);
 
-    // Calculate progress for the entire year (all classes)
-    let totalUnitsYear = 0;
-    let assignedUnitsYear = 0;
-    alleVakken.forEach(vak => {
-        const klassen = vak.klassen || [];
-        klassen.forEach(klas => {
-            if (vak.type === 'ontwikkelweken' && vak.ontwikkelweken) {
-                [1, 2, 3, 4, 5, 6, 7, 8].forEach(ow => {
-                    const count = vak.ontwikkelweken[ow] || 0;
-                    totalUnitsYear += count;
-                    for (let i = 1; i <= count; i++) {
-                        const blokjeId = `${vak.id}-${klas}-OW${ow}-${i}`;
-                        if (state.toewijzingen.some(t => t.blokjeId === blokjeId)) assignedUnitsYear++;
-                    }
-                });
-            } else if (vak.periodes) {
-                [1, 2, 3, 4].forEach(p => {
-                    const count = vak.periodes[p] || 0;
-                    totalUnitsYear += count;
-                    for (let i = 1; i <= count; i++) {
-                        const blokjeId = `${vak.id}-${klas}-P${p}-${i}`;
-                        if (state.toewijzingen.some(t => t.blokjeId === blokjeId)) assignedUnitsYear++;
-                    }
-                });
-            }
-        });
+    // Year & class progress
+    const yearStats = calculateUnfilteredLeerjaarProgress(leerjaar.naam, leerjaar.klassen || [], alleVakken);
+    const yearPct = yearStats.total > 0 ? Math.round((yearStats.selected / yearStats.total) * 100) : 0;
+
+    let classTotal = 0;
+    let classSelected = 0;
+    klassenToShow.forEach(k => {
+        const s = calculateKlasProgressUnfiltered(k, alleVakken);
+        classTotal += s.total;
+        classSelected += s.selected;
     });
+    const classPct = classTotal > 0 ? Math.round((classSelected / classTotal) * 100) : 0;
+    const classOpen = Math.max(0, classTotal - classSelected);
 
-    // Calculate progress for selected class(es)
-    let totalUnitsClass = 0;
-    let assignedUnitsClass = 0;
-    alleVakken.forEach(vak => {
-        const klassen = vak.klassen || [];
-        klassenToShow.forEach(targetKlas => {
-            if (!klassen.includes(targetKlas)) return;
-            if (vak.type === 'ontwikkelweken' && vak.ontwikkelweken) {
-                [1, 2, 3, 4, 5, 6, 7, 8].forEach(ow => {
-                    const count = vak.ontwikkelweken[ow] || 0;
-                    totalUnitsClass += count;
-                    for (let i = 1; i <= count; i++) {
-                        const blokjeId = `${vak.id}-${targetKlas}-OW${ow}-${i}`;
-                        if (state.toewijzingen.some(t => t.blokjeId === blokjeId)) assignedUnitsClass++;
-                    }
-                });
-            } else if (vak.periodes) {
-                [1, 2, 3, 4].forEach(p => {
-                    const count = vak.periodes[p] || 0;
-                    totalUnitsClass += count;
-                    for (let i = 1; i <= count; i++) {
-                        const blokjeId = `${vak.id}-${targetKlas}-P${p}-${i}`;
-                        if (state.toewijzingen.some(t => t.blokjeId === blokjeId)) assignedUnitsClass++;
-                    }
-                });
-            }
-        });
-    });
-
-    const yearPct = totalUnitsYear > 0 ? Math.round((assignedUnitsYear / totalUnitsYear) * 100) : 0;
-    const classPct = totalUnitsClass > 0 ? Math.round((assignedUnitsClass / totalUnitsClass) * 100) : 0;
-
-    leerjaarTitel.innerHTML = `<span style="color:var(--accent-primary)">${klassenState.geselecteerdLeerjaar}</span> <span style="color:#ffe9a0;font-size:0.7rem">(${yearPct}% verdeeld)</span>`;
-
-    // Title: show "Alle klassen" or specific class name
-    const klasLabel = klassenState.geselecteerdeKlas === 'alle'
-        ? 'Alle klassen'
-        : escapeHtml(klassenState.geselecteerdeKlas);
-    // Only show percentage for specific class, not for "Alle klassen" (redundant with year %)
-    const klasPctHtml = klassenState.geselecteerdeKlas === 'alle'
-        ? ''
-        : ` <span style="color:#ffe9a0;font-size:0.7rem">(${classPct}% verdeeld)</span>`;
-    titel.innerHTML = `<span style="color:var(--accent-primary)">${klasLabel}</span>${klasPctHtml}`;
+    if (leerjaarTitel) {
+        leerjaarTitel.innerHTML = `<span style="color:var(--accent-primary)">${escapeHtml(leerjaar.naam)}</span> <span class="klas-pct-badge">${yearPct}% verdeeld</span>`;
+    }
+    if (titel) {
+        const klasLabel = (!klassenState.geselecteerdeKlas || klassenState.geselecteerdeKlas === 'alle')
+            ? 'Alle klassen'
+            : escapeHtml(klassenState.geselecteerdeKlas);
+        const openBadge = classOpen > 0
+            ? ` <span class="klas-open-summary">${classOpen} eenh. open</span>`
+            : ` <span class="klas-done-summary">✓ 100% verdeeld</span>`;
+        titel.innerHTML = `<span style="color:var(--text-primary)">• ${klasLabel}</span>${klassenState.geselecteerdeKlas && klassenState.geselecteerdeKlas !== 'alle' ? ` <span class="klas-pct-badge">${classPct}%</span>` : ''}${openBadge}`;
+    }
 
     if (alleVakken.length === 0) {
         container.innerHTML = '<p class="empty-state">Geen lessen voor dit leerjaar</p>';
         return;
     }
 
-    // Store original klas selection for restoration
-    const originalKlas = klassenState.geselecteerdeKlas;
+    const onlyOpen = !!klassenState.onlyOpen;
+    let totalRenderedCards = 0;
 
-    // Generate HTML: loop through classes, then 4 periods per class
-    container.innerHTML = klassenToShow.map(currentKlas => {
-        // Temporarily set klas for render functions to use
-        klassenState.geselecteerdeKlas = currentKlas;
+    const html = klassenToShow.map(currentKlas => {
+        const klasStats = calculateKlasProgressUnfiltered(currentKlas, alleVakken);
+        const kPct = klasStats.total > 0 ? Math.round((klasStats.selected / klasStats.total) * 100) : 0;
+        const kOpen = Math.max(0, klasStats.total - klasStats.selected);
 
-        // Class header (only if showing multiple classes)
+        if (onlyOpen && kOpen === 0) return '';
+
+        const periodesHtml = [1, 2, 3, 4].map(periode => {
+            const ow1 = (periode - 1) * 2 + 1;
+            const ow2 = (periode - 1) * 2 + 2;
+
+            const sortByUnits = (keyGetter) => (a, b) => {
+                const uA = keyGetter(a);
+                const uB = keyGetter(b);
+                if (uB !== uA) return uB - uA;
+                return (a.naam || '').localeCompare(b.naam || '', 'nl');
+            };
+
+            let basisList = basisVakken
+                .filter(v => (v.periodes?.[periode] || 0) > 0)
+                .sort(sortByUnits(v => v.periodes[periode] || 0));
+            let ow1List = owVakken
+                .filter(v => (v.ontwikkelweken?.[ow1] || 0) > 0)
+                .sort(sortByUnits(v => v.ontwikkelweken[ow1] || 0));
+            let ow2List = owVakken
+                .filter(v => (v.ontwikkelweken?.[ow2] || 0) > 0)
+                .sort(sortByUnits(v => v.ontwikkelweken[ow2] || 0));
+
+            if (onlyOpen) {
+                basisList = basisList.filter(v => getLessonAssignments(v.id, currentKlas, `P${periode}`).openCount > 0);
+                ow1List = ow1List.filter(v => getLessonAssignments(v.id, currentKlas, `OW${ow1}`).openCount > 0);
+                ow2List = ow2List.filter(v => getLessonAssignments(v.id, currentKlas, `OW${ow2}`).openCount > 0);
+                if (basisList.length === 0 && ow1List.length === 0 && ow2List.length === 0) {
+                    return '';
+                }
+            }
+
+            totalRenderedCards += basisList.length + ow1List.length + ow2List.length;
+
+            return `
+                <div class="periode-row periode-row-3col">
+                    <div class="periode-section basisweken-section">
+                        <div class="periode-section-header">
+                            <h4>📚 Periode ${periode}</h4>
+                            <span class="periode-section-count">${state.basisweken[periode] || 8} weken</span>
+                        </div>
+                        ${basisList.map(v => renderKlasLesCard(v, `P${periode}`, currentKlas)).join('')}
+                        ${basisList.length === 0 ? `<p class="empty-state compact-empty">${onlyOpen ? '✓ Alles verdeeld' : 'Geen lessen'}</p>` : ''}
+                    </div>
+                    <div class="periode-section ow-section">
+                        <div class="periode-section-header">
+                            <h4>⭐ Ontwikkelweek ${ow1}</h4>
+                        </div>
+                        ${ow1List.map(v => renderKlasLesCard(v, `OW${ow1}`, currentKlas)).join('')}
+                        ${ow1List.length === 0 ? `<p class="empty-state compact-empty">${onlyOpen ? '✓ Alles verdeeld' : 'Geen lessen'}</p>` : ''}
+                    </div>
+                    <div class="periode-section ow-section">
+                        <div class="periode-section-header">
+                            <h4>⭐ Ontwikkelweek ${ow2}</h4>
+                        </div>
+                        ${ow2List.map(v => renderKlasLesCard(v, `OW${ow2}`, currentKlas)).join('')}
+                        ${ow2List.length === 0 ? `<p class="empty-state compact-empty">${onlyOpen ? '✓ Alles verdeeld' : 'Geen lessen'}</p>` : ''}
+                    </div>
+                </div>
+            `;
+        }).join('');
+
+        if (!periodesHtml) return '';
+
         const classHeader = klassenToShow.length > 1 ? `
-            <div class="klas-section-header">
-                <h3 style="color: var(--accent-primary); margin: var(--space-md) 0 var(--space-sm);">📚 ${escapeHtml(currentKlas)}</h3>
+            <div class="klas-section-header" data-klas="${escapeHtml(currentKlas)}">
+                <h3>🏫 ${escapeHtml(currentKlas)}</h3>
+                <span class="klas-pct-badge">${kPct}%</span>
+                ${kOpen > 0 ? `<span class="klas-open-summary">${kOpen} eenh. open</span>` : '<span class="klas-done-summary">✓ compleet</span>'}
             </div>
         ` : '';
 
-        const periodesHtml = [1, 2, 3, 4].map(periode => {
-            const ow1 = (periode - 1) * 2 + 1;  // OW1, OW3, OW5, OW7
-            const ow2 = (periode - 1) * 2 + 2;  // OW2, OW4, OW6, OW8
-
-            const basisVakkenMetPeriode = basisVakken
-                .filter(v => (v.periodes[periode] || 0) > 0)
-                .sort((a, b) => {
-                    const unitsA = a.periodes[periode] || 0;
-                    const unitsB = b.periodes[periode] || 0;
-                    if (unitsB !== unitsA) return unitsB - unitsA; // Most units first
-                    return (a.naam || '').localeCompare(b.naam || '', 'nl'); // Alphabetically
-                });
-            const owVakkenMetOW1 = owVakken
-                .filter(v => (v.ontwikkelweken[ow1] || 0) > 0)
-                .sort((a, b) => {
-                    const unitsA = a.ontwikkelweken[ow1] || 0;
-                    const unitsB = b.ontwikkelweken[ow1] || 0;
-                    if (unitsB !== unitsA) return unitsB - unitsA;
-                    return (a.naam || '').localeCompare(b.naam || '', 'nl');
-                });
-            const owVakkenMetOW2 = owVakken
-                .filter(v => (v.ontwikkelweken[ow2] || 0) > 0)
-                .sort((a, b) => {
-                    const unitsA = a.ontwikkelweken[ow2] || 0;
-                    const unitsB = b.ontwikkelweken[ow2] || 0;
-                    if (unitsB !== unitsA) return unitsB - unitsA;
-                    return (a.naam || '').localeCompare(b.naam || '', 'nl');
-                });
-            // Calculate lesuren per class/vak for this period (for the selected docent) - ALL LEERJAREN
-            const lesuurPerKlasVak = {};
-
-            // Calculate for basisweken - all vakken across all leerjaren
-            state.vakken.filter(v => v.type !== 'ontwikkelweken' && v.periodes && (v.periodes[periode] || 0) > 0).forEach(vak => {
-                const count = vak.periodes[periode] || 0;
-                const klassen = vak.klassen || [];
-                const vakAfkorting = (vak.naam || '').substring(0, 3).toLowerCase();
-                klassen.forEach(klas => {
-                    const key = `${klas} (${vakAfkorting})`;
-                    for (let i = 1; i <= count; i++) {
-                        const blokjeId = `${vak.id}-${klas}-P${periode}-${i}`;
-                        const toewijzing = state.toewijzingen.find(t => t.blokjeId === blokjeId && t.docentId === klassenState.geselecteerdeDocent);
-                        if (toewijzing) {
-                            if (!lesuurPerKlasVak[key]) lesuurPerKlasVak[key] = { basis: 0, ow1: 0, ow2: 0, vakNaam: vak.naam };
-                            lesuurPerKlasVak[key].basis += 0.5; // 1 eenheid = 0.5 klokuur
-                        }
-                    }
-                });
-            });
-
-            // Calculate for OW1 - all vakken across all leerjaren
-            state.vakken.filter(v => v.type === 'ontwikkelweken' && v.ontwikkelweken && (v.ontwikkelweken[ow1] || 0) > 0).forEach(vak => {
-                const count = vak.ontwikkelweken[ow1] || 0;
-                const klassen = vak.klassen || [];
-                const vakAfkorting = (vak.naam || '').substring(0, 3).toLowerCase();
-                klassen.forEach(klas => {
-                    const key = `${klas} (${vakAfkorting})`;
-                    for (let i = 1; i <= count; i++) {
-                        const blokjeId = `${vak.id}-${klas}-OW${ow1}-${i}`;
-                        const toewijzing = state.toewijzingen.find(t => t.blokjeId === blokjeId && t.docentId === klassenState.geselecteerdeDocent);
-                        if (toewijzing) {
-                            if (!lesuurPerKlasVak[key]) lesuurPerKlasVak[key] = { basis: 0, ow1: 0, ow2: 0, vakNaam: vak.naam };
-                            lesuurPerKlasVak[key].ow1 += 0.5;
-                        }
-                    }
-                });
-            });
-
-            // Calculate for OW2 - all vakken across all leerjaren
-            state.vakken.filter(v => v.type === 'ontwikkelweken' && v.ontwikkelweken && (v.ontwikkelweken[ow2] || 0) > 0).forEach(vak => {
-                const count = vak.ontwikkelweken[ow2] || 0;
-                const klassen = vak.klassen || [];
-                const vakAfkorting = (vak.naam || '').substring(0, 3).toLowerCase();
-                klassen.forEach(klas => {
-                    const key = `${klas} (${vakAfkorting})`;
-                    for (let i = 1; i <= count; i++) {
-                        const blokjeId = `${vak.id}-${klas}-OW${ow2}-${i}`;
-                        const toewijzing = state.toewijzingen.find(t => t.blokjeId === blokjeId && t.docentId === klassenState.geselecteerdeDocent);
-                        if (toewijzing) {
-                            if (!lesuurPerKlasVak[key]) lesuurPerKlasVak[key] = { basis: 0, ow1: 0, ow2: 0, vakNaam: vak.naam };
-                            lesuurPerKlasVak[key].ow2 += 0.5;
-                        }
-                    }
-                });
-            });
-
-            // Calculate totals
-            let totaalBasis = 0, totaalOw1 = 0, totaalOw2 = 0;
-            Object.values(lesuurPerKlasVak).forEach(v => {
-                totaalBasis += v.basis;
-                totaalOw1 += v.ow1;
-                totaalOw2 += v.ow2;
-            });
-
-            const klassenRows = Object.keys(lesuurPerKlasVak).sort().map(key => {
-                const v = lesuurPerKlasVak[key];
-                return `<div class="uren-mini-row" title="${escapeHtml(v.vakNaam || '')}"><span>${escapeHtml(key)}</span><span>${v.basis.toFixed(1)}</span><span>${v.ow1.toFixed(1)}</span><span>${v.ow2.toFixed(1)}</span></div>`;
-            }).join('');
-
-            return `
-            <div class="periode-row">
-                <div class="periode-section basisweken-section">
-                    <div class="periode-section-header">
-                        <h4>📚 Periode ${periode}</h4>
-                    </div>
-                    ${renderVakSections(basisVakkenMetPeriode, periode, 'P', currentKlas)}
-                    ${basisVakkenMetPeriode.length === 0 ? '<p class="empty-state" style="font-size:0.75rem">Geen lessen</p>' : ''}
-                </div>
-                <div class="periode-section ow-section">
-                    <div class="periode-section-header">
-                        <h4>⭐ Ontwikkelweek ${ow1}</h4>
-                    </div>
-                    ${renderVakSectionsOW(owVakkenMetOW1, ow1, currentKlas)}
-                    ${owVakkenMetOW1.length === 0 ? '<p class="empty-state" style="font-size:0.75rem">Geen lessen</p>' : ''}
-                </div>
-                <div class="periode-section ow-section">
-                    <div class="periode-section-header">
-                        <h4>⭐ Ontwikkelweek ${ow2}</h4>
-                    </div>
-                    ${renderVakSectionsOW(owVakkenMetOW2, ow2, currentKlas)}
-                    ${owVakkenMetOW2.length === 0 ? '<p class="empty-state" style="font-size:0.75rem">Geen lessen</p>' : ''}
-                </div>
-                <div class="periode-section lesuren-section">
-                    <div class="periode-section-header">
-                        <h4>🕐 Lesuren per week P${periode} <small style="font-weight:normal;color:var(--text-muted);font-size:0.6rem">(in klokuren)</small></h4>
-                    </div>
-                    <div class="lesuren-tabel">
-                        <div class="uren-mini-header"><span>Klas</span><span>Basis</span><span>OW${ow1}</span><span>OW${ow2}</span></div>
-                        ${klassenRows || '<div class="uren-mini-row empty-state" style="font-size:0.75rem">Geen selecties</div>'}
-                        <div class="uren-mini-subtotal"><span>Totaal</span><span>${totaalBasis.toFixed(1)}</span><span>${totaalOw1.toFixed(1)}</span><span>${totaalOw2.toFixed(1)}</span></div>
-                    </div>
-                </div>
-            </div>
-        `;
-        }).join('');
-
-        return classHeader + periodesHtml;
+        return `<div class="klas-block" data-klas="${escapeHtml(currentKlas)}">${classHeader}${periodesHtml}</div>`;
     }).join('');
 
-    // Restore original klas selection
-    klassenState.geselecteerdeKlas = originalKlas;
-}
-
-function renderVakSections(vakken, periode, prefix, klas) {
-    return vakken.map(vak => {
-        const count = vak.periodes[periode] || 0;
-        const { allAvailableMine, someMine } = checkVakSelectionState(vak, `${prefix}${periode}`, count, klas);
-
-        return `
-            <div class="vak-section">
-                <div class="vak-section-header">
-                    <span class="vak-section-color" style="background: ${vak.kleur}"></span>
-                    <span class="vak-section-naam">${escapeHtml(vak.naam)} ${vak.splitsbaar !== false ? '✂️' : '🔒'}</span>
-                    <label class="select-all-label" title="Alles selecteren/deselecteren">
-                        <input type="checkbox" 
-                               class="select-all-checkbox" 
-                               ${allAvailableMine ? 'checked' : ''} 
-                               ${someMine ? 'data-indeterminate="true"' : ''}
-                               onchange="toggleAllVakLeseenheden('${vak.id}', '${prefix}${periode}', this.checked, '${klas}')">
-                        <span>${vak.splitsbaar !== false ? 'alles' : 'selecteer'}</span>
-                    </label>
-                </div>
-                <div class="leseenheid-checkboxes${vak.splitsbaar === false ? ' non-splittable' : ''}">
-                    ${renderLeseenheidCheckboxes(vak, `${prefix}${periode}`, count, klas)}
-                </div>
-            </div>
-        `;
-    }).join('');
-}
-
-function renderVakSectionsOW(vakken, ow, klas) {
-    return vakken.map(vak => {
-        const count = vak.ontwikkelweken[ow] || 0;
-        const { allAvailableMine, someMine } = checkVakSelectionState(vak, `OW${ow}`, count, klas);
-
-        return `
-            <div class="vak-section">
-                <div class="vak-section-header">
-                    <span class="vak-section-color" style="background: ${vak.kleur}"></span>
-                    <span class="vak-section-naam">${escapeHtml(vak.naam)} ${vak.splitsbaar !== false ? '✂️' : '🔒'}</span>
-                    <label class="select-all-label" title="Alles selecteren/deselecteren">
-                        <input type="checkbox" 
-                               class="select-all-checkbox" 
-                               ${allAvailableMine ? 'checked' : ''} 
-                               ${someMine ? 'data-indeterminate="true"' : ''}
-                               onchange="toggleAllVakLeseenheden('${vak.id}', 'OW${ow}', this.checked, '${klas}')">
-                        <span>${vak.splitsbaar !== false ? 'alles' : 'selecteer'}</span>
-                    </label>
-                </div>
-                <div class="leseenheid-checkboxes${vak.splitsbaar === false ? ' non-splittable' : ''}">
-                    ${renderLeseenheidCheckboxes(vak, `OW${ow}`, count, klas)}
-                </div>
-            </div>
-        `;
-    }).join('');
-}
-
-function checkVakSelectionState(vak, periodeKey, count, klas) {
-    let mineCount = 0;
-    let availableCount = 0;
-
-    for (let num = 1; num <= count; num++) {
-        const blokjeId = `${vak.id}-${klas}-${periodeKey}-${num}`;
-        const toewijzing = state.toewijzingen.find(t => t.blokjeId === blokjeId);
-        if (toewijzing && toewijzing.docentId === klassenState.geselecteerdeDocent) {
-            mineCount++;
-            availableCount++;
-        } else if (toewijzing) {
-            // taken by others
-        } else {
-            availableCount++;
-        }
-    }
-
-    return {
-        allAvailableMine: mineCount === availableCount && availableCount > 0,
-        someMine: mineCount > 0 && mineCount < availableCount
-    };
-}
-
-function renderLeseenheidCheckboxes(vak, periodeKey, count, klas) {
-    return Array.from({ length: count }, (_, i) => i + 1).map(num => {
-        const blokjeId = `${vak.id}-${klas}-${periodeKey}-${num}`;
-        const toewijzing = state.toewijzingen.find(t => t.blokjeId === blokjeId);
-        const isMine = toewijzing && toewijzing.docentId === klassenState.geselecteerdeDocent;
-        const isTaken = toewijzing && toewijzing.docentId !== klassenState.geselecteerdeDocent;
-        const takenByDocent = isTaken ? state.docenten.find(d => d.id === toewijzing.docentId)?.naam : '';
-        const isNonSplitsbaar = vak.splitsbaar === false;
-
-        let className = 'leseenheid-checkbox';
-        if (isMine) className += ' mine';
-        if (isTaken) className += ' taken';
-        if (isNonSplitsbaar && !isTaken && !isMine) className += ' locked';
-
-        // Click handler logic:
-        // - Splittable lessons: toggle individual unit
-        // - Non-splittable lessons: toggle ALL units at once (or show alert if taken)
-        let clickHandler = '';
-        if (!isNonSplitsbaar) {
-            clickHandler = `toggleLeseenheid('${blokjeId}', '${periodeKey}')`;
-        } else if (isTaken) {
-            clickHandler = `alert('Deze les is al geselecteerd door ${escapeHtml(takenByDocent || 'een andere docent')}')`;
-        } else {
-            // Non-splittable and not taken: toggle all units
-            const vakId = vak.id;
-            clickHandler = `toggleAllVakLeseenheden('${vakId}', '${periodeKey}', ${!isMine}, '${klas}')`;
-        }
-
-        return `<div class="${className}" 
-                    data-blokje-id="${blokjeId}"
-                    data-periode="${periodeKey}"
-                    ${isTaken ? `data-docent="${escapeHtml(takenByDocent)}"` : ''}
-                    onclick="${clickHandler}">${num}</div>`;
-    }).join('');
-}
-
-function toggleLeseenheid(blokjeId, periodeKey) {
-    if (!klassenState.geselecteerdeDocent) {
-        alert('Selecteer eerst een docent');
+    if (!html || totalRenderedCards === 0) {
+        container.innerHTML = onlyOpen
+            ? '<p class="empty-state">🎉 Alle lessen in deze selectie zijn 100% verdeeld!</p>'
+            : '<p class="empty-state">Geen lessen gevonden voor deze selectie.</p>';
         return;
     }
 
-    // Block changes if user is in read-only mode
-    if (isUserInReadOnlyMode()) {
-        alert('Je hebt alleen leesrechten - contact admin om wijzigingen te maken.');
-        return;
-    }
+    container.innerHTML = html;
+    if (typeof applyDocentHighlightToDOM === 'function') applyDocentHighlightToDOM();
+}
 
-    // Check if user can edit (teamlid can only edit own data)
-    if (!canUserEdit(klassenState.geselecteerdeDocent)) {
-        alert('Je kunt alleen je eigen toewijzingen wijzigen');
-        return;
-    }
+function renderKlasLesCard(vak, periodeKey, klas) {
+    const info = getLessonAssignments(vak.id, klas, periodeKey);
+    const isSplitsbaar = vak.splitsbaar !== false;
+    const docentById = getStateIndex().docentById;
 
-    const existing = state.toewijzingen.find(t => t.blokjeId === blokjeId && t.docentId === klassenState.geselecteerdeDocent);
-    const takenByOther = state.toewijzingen.find(t => t.blokjeId === blokjeId && t.docentId !== klassenState.geselecteerdeDocent);
-
-    if (takenByOther) {
-        const docent = state.docenten.find(d => d.id === takenByOther.docentId);
-        alert(`Deze leseenheid is al geselecteerd door ${docent?.naam || 'een andere docent'}`);
-        return;
-    }
-
-    if (existing) {
-        // Remove toewijzing
-        state.toewijzingen = state.toewijzingen.filter(t => !(t.blokjeId === blokjeId && t.docentId === klassenState.geselecteerdeDocent));
+    // Summary pills of assigned docents (or open indicator)
+    let statusHtml = '';
+    if (info.status === 'empty') {
+        statusHtml = `<span class="klas-les-badge open">+ Koppel (${info.total}e)</span>`;
+    } else if (info.status === 'partial') {
+        const names = info.byDocent.map(d => `${escapeHtml(d.docent?.naam || '?')} (${d.count})`).join(', ');
+        statusHtml = `<span class="klas-les-assigned-names">${names}</span> <span class="klas-les-badge partial">${info.openCount} open</span>`;
     } else {
-        // Add toewijzing
-        state.toewijzingen.push({
-            blokjeId,
-            docentId: klassenState.geselecteerdeDocent,
-            periode: periodeKey
-        });
+        const names = info.byDocent.map(d =>
+            info.byDocent.length > 1
+                ? `${escapeHtml(d.docent?.naam || '?')} (${d.count})`
+                : escapeHtml(d.docent?.naam || '?')
+        ).join(' • ');
+        statusHtml = `<span class="klas-les-badge complete">✓ ${names}</span>`;
     }
 
-    saveToLocalStorage();
-    renderKlassenCurriculum();
+    const unitsHtml = info.units.map(u => {
+        const docent = u.docentId ? docentById.get(u.docentId) : null;
+        const afk = docent ? (docent.naam || '').substring(0, 3).toLowerCase() : '+';
+        const title = docent ? `${docent.naam} (eenheid ${u.num}) — Alt+klik = Urenbonnetje` : `Openstaande eenheid ${u.num} — klik om te koppelen`;
+        return `<div class="klas-unit-box ${docent ? 'filled' : 'open'}"
+                     style="${docent ? `background: ${vak.kleur}; border-color: ${vak.kleur};` : ''}"
+                     data-vak-id="${vak.id}"
+                     data-klas="${escapeHtml(klas)}"
+                     data-periode="${periodeKey}"
+                     data-unit-num="${u.num}"
+                     data-docent-id="${u.docentId || ''}"
+                     title="${escapeHtml(title)}"
+                     onclick="handleUnitQuickClick(event, this)">${escapeHtml(afk)}</div>`;
+    }).join('');
+
+    return `
+        <div class="klas-les-card status-${info.status}"
+             style="border-left-color: ${vak.kleur}"
+             data-vak-id="${vak.id}"
+             data-klas="${escapeHtml(klas)}"
+             data-periode="${periodeKey}"
+             onclick="handleLessonQuickClick(event, this)">
+            <div class="klas-les-top">
+                <div class="klas-les-title-wrap">
+                    <span class="klas-les-naam">${escapeHtml(vak.naam)}</span>
+                    <span class="klas-les-meta">${isSplitsbaar ? '✂️' : '🔒'} ${info.total}e (${(info.total * 0.5).toFixed(1)}u)</span>
+                </div>
+                <div class="klas-les-status">${statusHtml}</div>
+            </div>
+            <div class="klas-les-units">${unitsHtml}</div>
+        </div>
+    `;
 }
-
-function toggleAllVakLeseenheden(vakId, periodeKey, selectAll, klas) {
-    if (!klassenState.geselecteerdeDocent) {
-        alert('Selecteer eerst een docent');
-        return;
-    }
-
-    // Block changes if user is in read-only mode
-    if (isUserInReadOnlyMode()) {
-        alert('Je hebt alleen leesrechten - contact admin om wijzigingen te maken.');
-        renderKlassenCurriculum(); // Reset checkbox state
-        return;
-    }
-
-    // Check if user can edit (teamlid can only edit own data)
-    if (!canUserEdit(klassenState.geselecteerdeDocent)) {
-        alert('Je kunt alleen je eigen toewijzingen wijzigen');
-        renderKlassenCurriculum(); // Reset checkbox state
-        return;
-    }
-
-    const vak = state.vakken.find(v => v.id === vakId);
-    if (!vak) return;
-
-    const isSplitsbaar = vak.splitsbaar !== false; // Default is splitsbaar
-
-    // Determine count based on periodeKey (P1-P4 or OW1-OW8)
-    let count = 0;
-    if (periodeKey.startsWith('OW')) {
-        const owNum = parseInt(periodeKey.substring(2));
-        count = vak.ontwikkelweken ? (vak.ontwikkelweken[owNum] || 0) : 0;
-    } else {
-        const pNum = parseInt(periodeKey.substring(1));
-        count = vak.periodes ? (vak.periodes[pNum] || 0) : 0;
-    }
-
-    // For non-splittable: check first if ANY unit is taken by someone else
-    if (!isSplitsbaar && selectAll) {
-        for (let num = 1; num <= count; num++) {
-            const blokjeId = `${vakId}-${klas}-${periodeKey}-${num}`;
-            const takenByOther = state.toewijzingen.find(t => t.blokjeId === blokjeId && t.docentId !== klassenState.geselecteerdeDocent);
-            if (takenByOther) {
-                const docent = state.docenten.find(d => d.id === takenByOther.docentId);
-                alert(`Deze leseenheid is al geselecteerd door ${docent?.naam || 'een andere docent'}`);
-                // Revert checkbox state by re-rendering
-                renderKlassenCurriculum();
-                return;
-            }
-        }
-    }
-
-    for (let num = 1; num <= count; num++) {
-        const blokjeId = `${vakId}-${klas}-${periodeKey}-${num}`;
-        const existing = state.toewijzingen.find(t => t.blokjeId === blokjeId && t.docentId === klassenState.geselecteerdeDocent);
-        const takenByOther = state.toewijzingen.find(t => t.blokjeId === blokjeId && t.docentId !== klassenState.geselecteerdeDocent);
-
-        if (takenByOther) {
-            // For splittable: skip silently. For non-splittable: already handled above
-            continue;
-        }
-
-        if (selectAll && !existing) {
-            // Add toewijzing
-            state.toewijzingen.push({
-                blokjeId,
-                docentId: klassenState.geselecteerdeDocent,
-                periode: periodeKey
-            });
-        } else if (!selectAll && existing) {
-            // Remove toewijzing
-            state.toewijzingen = state.toewijzingen.filter(t => !(t.blokjeId === blokjeId && t.docentId === klassenState.geselecteerdeDocent));
-        }
-    }
-
-    saveToLocalStorage();
-    renderKlassenCurriculum();
-}
-
-// Make toggle functions globally available
-window.toggleLeseenheid = toggleLeseenheid;
-window.toggleAllVakLeseenheden = toggleAllVakLeseenheden;
 
 // ============================================
-// TAKEN VIEW (Docent Task Selection)
+// TAKEN VIEW (Taak-gericht toewijzen)
 // ============================================
 
 let takenViewState = {
-    geselecteerdeDocent: null
+    statusFilter: 'alle'
 };
 
 function initTakenView() {
-    const docentSelect = document.getElementById('taken-docent');
-    if (!docentSelect) return;
-
-    docentSelect.addEventListener('change', () => {
-        takenViewState.geselecteerdeDocent = docentSelect.value || null;
-        renderTakenSelectie();
-    });
-
-    // Search input listener
     const searchInput = document.getElementById('taken-search');
     if (searchInput) {
         searchInput.addEventListener('input', () => {
             renderTakenSelectie();
         });
     }
-}
 
-function updateTakenDocentSelector() {
-    const selector = document.getElementById('taken-docent');
-    if (!selector) return;
-
-    const sortedDocenten = [...state.docenten].sort((a, b) => (a.naam || '').localeCompare(b.naam || ''));
-
-    // Auto-select current user if no selection yet
-    const currentDocentId = getCurrentUserDocentId();
-    if (!takenViewState.geselecteerdeDocent && currentDocentId) {
-        takenViewState.geselecteerdeDocent = currentDocentId;
-    }
-
-    // Build options without placeholder
-    selector.innerHTML = sortedDocenten.map(d =>
-        `<option value="${d.id}" ${takenViewState.geselecteerdeDocent === d.id ? 'selected' : ''}>${escapeHtml(d.naam)}</option>`
-    ).join('');
-
-    // If still nothing selected and there are docenten, select first
-    if (!takenViewState.geselecteerdeDocent && sortedDocenten.length > 0) {
-        takenViewState.geselecteerdeDocent = sortedDocenten[0].id;
-        selector.value = sortedDocenten[0].id;
+    const statusSelect = document.getElementById('taken-status-filter');
+    if (statusSelect) {
+        statusSelect.addEventListener('change', () => {
+            takenViewState.statusFilter = statusSelect.value || 'alle';
+            renderTakenSelectie();
+        });
     }
 }
 
@@ -5445,118 +7414,98 @@ function renderTakenSelectie() {
     const container = document.getElementById('taken-selectie-grid');
     if (!container) return;
 
-    updateTakenDocentSelector();
-
-    if (!takenViewState.geselecteerdeDocent) {
-        container.innerHTML = '<p class="empty-state">Selecteer een teamlid om taken te zien</p>';
-        return;
-    }
-
     if (state.taken.length === 0) {
         container.innerHTML = '<p class="empty-state">Nog geen taken aangemaakt in Takenbeheer</p>';
         return;
     }
 
-    // Get search query
     const searchInput = document.getElementById('taken-search');
     const searchQuery = (searchInput?.value || '').toLowerCase().trim();
+    const statusFilter = takenViewState.statusFilter || 'alle';
 
-    // Filter and sort tasks
-    const filteredTaken = state.taken.filter(taak =>
-        searchQuery === '' || (taak.naam || '').toLowerCase().includes(searchQuery)
-    );
+    const filteredTaken = state.taken.filter(taak => {
+        if (searchQuery && !(taak.naam || '').toLowerCase().includes(searchQuery)) return false;
+
+        if (statusFilter !== 'alle') {
+            const isVoorIedereen = taak.voorIedereen;
+            const assignedCount = isVoorIedereen
+                ? state.docenten.length
+                : state.docentTaken.filter(dt => dt.taakId === taak.id).length;
+            const isMaxOver = taak.maxDocenten && assignedCount > taak.maxDocenten;
+            const isExactWrong = taak.exactDocenten && assignedCount !== taak.exactDocenten;
+            const isProperlyDone = (isVoorIedereen || assignedCount > 0) && !isMaxOver && !isExactWrong;
+
+            if (statusFilter === 'open' && isProperlyDone) return false;
+            if (statusFilter === 'verdeeld' && !isProperlyDone) return false;
+        }
+        return true;
+    });
 
     if (filteredTaken.length === 0) {
-        container.innerHTML = '<p class="empty-state">Geen taken gevonden voor "' + escapeHtml(searchQuery) + '"</p>';
+        container.innerHTML = '<p class="empty-state">Geen taken gevonden voor deze filter</p>';
         return;
     }
 
-    // Sort tasks alphabetically
     const sortedTaken = [...filteredTaken].sort((a, b) => a.naam.localeCompare(b.naam, 'nl'));
 
     container.innerHTML = sortedTaken.map(taak => {
-        const totaalUren = Object.values(taak.urenPerPeriode).reduce((a, b) => a + b, 0);
+        const urenPerPeriode = taak.urenPerPeriode || { 1: 0, 2: 0, 3: 0, 4: 0 };
+        const totaalUren = Object.values(urenPerPeriode).reduce((a, b) => a + b, 0);
         const isVoorIedereen = taak.voorIedereen;
-
-        // Check if this docent has selected this task
-        const docentTaak = state.docentTaken.find(dt =>
-            dt.docentId === takenViewState.geselecteerdeDocent &&
-            dt.taakId === taak.id
-        );
-        const isSelected = !!docentTaak || isVoorIedereen;
-
-        // Get ALL docents who selected this task (including current user if selected)
-        const alleDocentenDieTaakHebben = state.docentTaken
-            .filter(dt => dt.taakId === taak.id)
-            .map(dt => {
-                const docent = state.docenten.find(d => d.id === dt.docentId);
-                return { id: dt.docentId, naam: docent ? docent.naam : 'Onbekend' };
-            });
-
-        // Get other docents (excluding current user)
-        const andereDocenten = alleDocentenDieTaakHebben
-            .filter(d => d.id !== takenViewState.geselecteerdeDocent)
-            .map(d => d.naam);
-
-        const totaalAantalDocenten = alleDocentenDieTaakHebben.length;
-        const isMaxOverschreden = taak.maxDocenten && totaalAantalDocenten > taak.maxDocenten;
-        const overschrijding = isMaxOverschreden ? totaalAantalDocenten - taak.maxDocenten : 0;
-
-        // Check exact docenten constraint
-        const isExactVerkeerd = taak.exactDocenten && totaalAantalDocenten !== taak.exactDocenten;
-        const exactVerschil = taak.exactDocenten ? totaalAantalDocenten - taak.exactDocenten : 0;
-
-        // Build docenten text (only warnings and other docents info, not constraint info - that's in header)
-        let docentenText = '';
-        const alleNamen = alleDocentenDieTaakHebben.map(d => d.naam);
-
-        if (isVoorIedereen) {
-            // No extra text needed - shown in header
-        } else if (alleNamen.length > 0) {
-            if (isMaxOverschreden) {
-                const teamlidText = overschrijding === 1 ? 'teamlid' : 'teamleden';
-                docentenText = `⚠️ Geselecteerd door: <strong>${alleNamen.join(', ')}</strong> <span class="max-overschreden">(${overschrijding} ${teamlidText} te veel)</span>`;
-            } else if (isExactVerkeerd && exactVerschil > 0) {
-                const teamlidText = exactVerschil === 1 ? 'teamlid' : 'teamleden';
-                docentenText = `⚠️ Geselecteerd door: <strong>${alleNamen.join(', ')}</strong> <span class="max-overschreden">(${exactVerschil} ${teamlidText} te veel)</span>`;
-            } else if (isExactVerkeerd && exactVerschil < 0) {
-                const tekort = Math.abs(exactVerschil);
-                const teamlidText = tekort === 1 ? 'teamlid' : 'teamleden';
-                docentenText = `⚠️ Geselecteerd door: <strong>${alleNamen.join(', ')}</strong> <span class="max-overschreden">(${tekort} ${teamlidText} te weinig)</span>`;
-            } else {
-                docentenText = `Geselecteerd door: <strong>${alleNamen.join(', ')}</strong>`;
-            }
-        }
-
-
         const kleur = taak.kleur || '#6366f1';
 
-        // Build constraint text
+        const alleDocentenDieTaakHebben = isVoorIedereen
+            ? sortDocenten(state.docenten).map(d => ({ id: d.id, naam: d.naam }))
+            : state.docentTaken
+                .filter(dt => dt.taakId === taak.id)
+                .map(dt => {
+                    const docent = state.docenten.find(d => d.id === dt.docentId);
+                    return docent ? { id: docent.id, naam: docent.naam } : null;
+                })
+                .filter(Boolean);
+
+        const count = alleDocentenDieTaakHebben.length;
+        const isMaxOverschreden = !isVoorIedereen && taak.maxDocenten && count > taak.maxDocenten;
+        const isExactVerkeerd = !isVoorIedereen && taak.exactDocenten && count !== taak.exactDocenten;
+        const isProperlyDone = (isVoorIedereen || count > 0) && !isMaxOverschreden && !isExactVerkeerd;
+
         const constraints = [];
-        if (isVoorIedereen) {
-            constraints.push('voor alle teamleden');
-        } else if (taak.exactDocenten) {
-            constraints.push(`exact ${taak.exactDocenten} ${taak.exactDocenten === 1 ? 'teamlid' : 'teamleden'}`);
-        } else if (taak.maxDocenten) {
-            constraints.push(`max ${taak.maxDocenten} ${taak.maxDocenten === 1 ? 'teamlid' : 'teamleden'}`);
-        }
-        if (taak.naarRato) {
-            constraints.push('naar rato');
-        }
+        if (isVoorIedereen) constraints.push('voor alle teamleden');
+        else if (taak.exactDocenten) constraints.push(`exact ${taak.exactDocenten} ${taak.exactDocenten === 1 ? 'teamlid' : 'teamleden'}`);
+        else if (taak.maxDocenten) constraints.push(`max ${taak.maxDocenten} ${taak.maxDocenten === 1 ? 'teamlid' : 'teamleden'}`);
+        if (taak.naarRato) constraints.push('naar rato');
         const constraintText = constraints.length > 0
             ? ` <span class="max-docenten-info">(${constraints.join('; ')})</span>`
             : '';
 
+        let warningHtml = '';
+        if (isMaxOverschreden) {
+            const diff = count - taak.maxDocenten;
+            warningHtml = `<span class="max-overschreden">⚠️ ${diff} te veel</span>`;
+        } else if (isExactVerkeerd) {
+            const diff = count - taak.exactDocenten;
+            warningHtml = diff > 0
+                ? `<span class="max-overschreden">⚠️ ${diff} te veel</span>`
+                : `<span class="max-overschreden">⚠️ ${Math.abs(diff)} te weinig</span>`;
+        }
+
+        const assignedChipsHtml = isVoorIedereen
+            ? `<span class="taak-chip-all">👥 Alle ${state.docenten.length} teamleden</span>`
+            : (alleDocentenDieTaakHebben.length > 0
+                ? alleDocentenDieTaakHebben.map(d => `<span class="taak-chip-assigned">${escapeHtml(d.naam)}</span>`).join('')
+                : '<span class="taak-chip-open">+ Koppel teamlid</span>');
+
         const itemClass = isVoorIedereen
             ? 'taak-selectie-item voor-iedereen'
-            : isSelected
+            : isProperlyDone
                 ? 'taak-selectie-item selected'
-                : 'taak-selectie-item';
+                : 'taak-selectie-item needs-attention';
 
         return `
-            <div class="${itemClass}" 
+            <div class="${itemClass}"
                  data-taak-id="${taak.id}"
-                 ${!isVoorIedereen ? `onclick="toggleTaakSelectie('${taak.id}')"` : ''}>
+                 style="border-left-color: ${kleur}"
+                 onclick="openTaskQuickAssign('${taak.id}', this, event)">
                 <div class="taak-selectie-icon-wrapper">
                     <div class="taak-doc-icon taak-doc-icon-small" style="background: ${kleur}">
                         <div class="taak-doc-fold"></div>
@@ -5564,72 +7513,25 @@ function renderTakenSelectie() {
                             <span></span><span></span><span></span>
                         </div>
                     </div>
-                    <div class="taak-selectie-checkbox-overlay ${isSelected ? 'checked' : ''}">
-                        ${isSelected ? '✓' : ''}
-                    </div>
                 </div>
                 <div class="taak-selectie-info">
                     <div class="taak-selectie-header">
                         <span class="taak-selectie-naam">${escapeHtml(taak.naam)}${constraintText}</span>
+                        ${warningHtml}
                     </div>
                     <div class="taak-selectie-meta">
                         <span>⏱️ ${totaalUren.toFixed(1)}u totaal</span>
-                        <span class="taak-periodes-inline">P1: ${taak.urenPerPeriode[1].toFixed(1)} • P2: ${taak.urenPerPeriode[2].toFixed(1)} • P3: ${taak.urenPerPeriode[3].toFixed(1)} • P4: ${taak.urenPerPeriode[4].toFixed(1)}</span>
+                        <span class="taak-periodes-inline">P1: ${(urenPerPeriode[1] || 0).toFixed(1)} • P2: ${(urenPerPeriode[2] || 0).toFixed(1)} • P3: ${(urenPerPeriode[3] || 0).toFixed(1)} • P4: ${(urenPerPeriode[4] || 0).toFixed(1)}</span>
                     </div>
-                    ${docentenText ? `<div class="taak-selectie-docenten">${docentenText}</div>` : ''}
+                    <div class="taak-assigned-chips">
+                        ${assignedChipsHtml}
+                        ${!isVoorIedereen && alleDocentenDieTaakHebben.length > 0 ? '<span class="taak-chip-add">+ / ✏️</span>' : ''}
+                    </div>
                 </div>
             </div>
         `;
     }).join('');
 }
-
-function toggleTaakSelectie(taakId) {
-    // Block changes if user is in read-only mode
-    if (isUserInReadOnlyMode()) {
-        alert('Je hebt alleen leesrechten - contact admin om wijzigingen te maken.');
-        return;
-    }
-
-    if (!takenViewState.geselecteerdeDocent) {
-        alert('Selecteer eerst een docent');
-        return;
-    }
-
-    // Check if user can edit (teamlid can only edit own data)
-    if (!canUserEdit(takenViewState.geselecteerdeDocent)) {
-        alert('Je kunt alleen je eigen taken wijzigen');
-        return;
-    }
-
-    const taak = state.taken.find(t => t.id === taakId);
-    if (!taak) return;
-
-    // Don't allow toggling "voor iedereen" tasks
-    if (taak.voorIedereen) return;
-
-    const existingIndex = state.docentTaken.findIndex(dt =>
-        dt.docentId === takenViewState.geselecteerdeDocent &&
-        dt.taakId === taakId
-    );
-
-    if (existingIndex >= 0) {
-        // Remove selection
-        state.docentTaken.splice(existingIndex, 1);
-    } else {
-        // Add selection
-        state.docentTaken.push({
-            docentId: takenViewState.geselecteerdeDocent,
-            taakId: taakId,
-            periodes: { ...taak.urenPerPeriode }
-        });
-    }
-
-    saveToLocalStorage();
-    renderTakenSelectie();
-}
-
-// Make toggle function globally available
-window.toggleTaakSelectie = toggleTaakSelectie;
 
 function initVerdelingView() {
     const selector = document.getElementById('select-docent');
@@ -6202,12 +8104,6 @@ function getConflictDocent(blokjeId) {
 let draggedBlokjeId = null;
 
 function handleDragStart(event) {
-    // Block drag if user is in read-only mode
-    if (isUserInReadOnlyMode()) {
-        event.preventDefault();
-        return;
-    }
-
     draggedBlokjeId = event.target.dataset.blokjeId;
     event.target.classList.add('dragging');
     event.dataTransfer.effectAllowed = 'move';
@@ -6227,13 +8123,6 @@ function handleDragOver(event) {
 function handleDrop(event, target, periode = null) {
     event.preventDefault();
     event.currentTarget.classList.remove('drag-over');
-
-    // Block changes if user is in read-only mode
-    if (isUserInReadOnlyMode()) {
-        alert('Je hebt alleen leesrechten - contact admin om wijzigingen te maken.');
-        draggedBlokjeId = null;
-        return;
-    }
 
     if (!draggedBlokjeId) return;
 
@@ -6294,8 +8183,35 @@ window.handleDrop = handleDrop;
 
 let dashboardState = {
     currentNiveau: 1,
-    selectedLeerjaar: 'alle'
+    selectedLeerjaar: 'alle',
+    onlyOpen: false
 };
+
+function toggleDashboardOnlyOpen() {
+    dashboardState.onlyOpen = !dashboardState.onlyOpen;
+    const btn = document.getElementById('filter-only-open-btn');
+    if (btn) btn.classList.toggle('active', dashboardState.onlyOpen);
+    renderDashboardLessen();
+}
+window.toggleDashboardOnlyOpen = toggleDashboardOnlyOpen;
+
+function filterDashboardToKlas(leerjaarNaam, klas) {
+    const ljSel = document.getElementById('filter-leerjaar');
+    const klasSel = document.getElementById('filter-klas');
+    if (!ljSel || !klasSel) return;
+
+    if (ljSel.value === leerjaarNaam && klasSel.value === klas) {
+        // Clicking the already-filtered class zooms back out to that leerjaar
+        klasSel.value = 'alle';
+    } else {
+        ljSel.value = leerjaarNaam;
+        updateFilterKlassen();
+        updateFilterVakken();
+        klasSel.value = klas;
+    }
+    renderDashboardLessen();
+}
+window.filterDashboardToKlas = filterDashboardToKlas;
 
 function switchDashboardNiveau(niveau) {
     dashboardState.currentNiveau = niveau;
@@ -6346,6 +8262,9 @@ function switchDashboardNiveau(niveau) {
         case 3:
             renderDashboardPvi();
             break;
+    }
+    if (typeof renderUrenbonnetje === 'function') {
+        renderUrenbonnetje();
     }
 }
 
@@ -6595,10 +8514,10 @@ function exportPviToExcel() {
     }
 
     const allBlokjes = generateAllBlokjes();
-    const sortedDocenten = [...state.docenten].sort((a, b) => a.naam.localeCompare(b.naam, 'nl'));
+    const sortedDocenten = sortDocenten(state.docenten);
 
     if (sortedDocenten.length === 0) {
-        alert('Geen docenten om te exporteren.');
+        alert('Geen teamleden om te exporteren.');
         return;
     }
 
@@ -6629,31 +8548,18 @@ function exportPviToExcel() {
             state.docentTaken.some(dt => dt.docentId === docent.id && dt.taakId === taak.id)
         );
 
-        const brutoFTE = docent.fte || 1;
-        const inhouding = docent.inhouding || 0;
-        const nettoFTE = brutoFTE - inhouding;
-        const beschikbareUren = nettoFTE * 1659;
-        const onderwijsBeschikbaar = beschikbareUren * 0.75;
-        const takenBeschikbaar = beschikbareUren * 0.25;
-
-        // Calculate onderwijs geselecteerd
-        let onderwijsGeselecteerd = 0;
-        docentToewijzingen.forEach(t => {
-            const blokje = allBlokjes.find(b => b.id === t.blokjeId);
-            if (blokje) onderwijsGeselecteerd += blokje.klokuren || 0;
-        });
-
-        // Calculate taken geselecteerd
-        let takenGeselecteerd = 0;
-        mijnTaken.forEach(taak => {
-            let uren = Object.values(taak.urenPerPeriode || { 1: 0, 2: 0, 3: 0, 4: 0 }).reduce((a, b) => a + b, 0);
-            if (taak.naarRato) uren = uren * nettoFTE;
-            takenGeselecteerd += uren;
-        });
-
-        const onderwijsVerschil = onderwijsBeschikbaar - onderwijsGeselecteerd;
-        const takenVerschil = takenBeschikbaar - takenGeselecteerd;
-        const totaalVerschil = beschikbareUren - (onderwijsGeselecteerd + takenGeselecteerd);
+        const hrs = calculateDocentHours(docent);
+        const brutoFTE = hrs.brutoFTE;
+        const inhouding = hrs.inhouding;
+        const nettoFTE = hrs.nettoFTE;
+        const beschikbareUren = hrs.beschikbareUren;
+        const onderwijsBeschikbaar = hrs.onderwijsBeschikbaar;
+        const takenBeschikbaar = hrs.takenBeschikbaar;
+        const onderwijsGeselecteerd = Number(hrs.onderwijsGeselecteerd.toFixed(1));
+        const takenGeselecteerd = Number(hrs.takenGeselecteerd.toFixed(1));
+        const onderwijsVerschil = Number(hrs.onderwijsVerschil.toFixed(1));
+        const takenVerschil = Number(hrs.takenVerschil.toFixed(1));
+        const totaalVerschil = Number(hrs.totaalVerschil.toFixed(1));
 
         // Build lessen summaries per period (with newlines instead of <br>)
         const buildLessenSummary = (periodeFilter) => {
@@ -6951,10 +8857,15 @@ function updateFilterVakken() {
 window.updateFilterVakken = updateFilterVakken;
 
 function renderDashboardLessen() {
-    // Update filter dropdowns
+    // Update filter dropdowns & brush bar
     updateFilterLeerjaren();
     updateFilterKlassen();
     updateFilterVakken();
+    updateAllBrushBars();
+
+    // Sync onlyOpen button active state
+    const onlyOpenBtn = document.getElementById('filter-only-open-btn');
+    if (onlyOpenBtn) onlyOpenBtn.classList.toggle('active', !!dashboardState.onlyOpen);
 
     // Read filter values
     const selectedLeerjaar = document.getElementById('filter-leerjaar')?.value || 'alle';
@@ -6982,13 +8893,13 @@ function renderDashboardLessen() {
         ? [...state.leerjaren].sort((a, b) => a.naam.localeCompare(b.naam, 'nl'))
         : state.leerjaren.filter(l => l.naam === selectedLeerjaar);
 
-    container.innerHTML = leerjarenToShow.map(leerjaar => {
+    const renderedSections = leerjarenToShow.map(leerjaar => {
         // Filter klassen if specific klas is selected
         let klassen = leerjaar.klassen || [];
         if (selectedKlas !== 'alle') {
             klassen = klassen.filter(k => k === selectedKlas);
         }
-        if (klassen.length === 0) return ''; // Skip leerjaar if no matching klassen
+        if (klassen.length === 0) return '';
 
         const leerjaarVakken = state.vakken.filter(v => v.leerjaar === leerjaar.naam);
 
@@ -7003,38 +8914,54 @@ function renderDashboardLessen() {
             return stats.total > 0 ? Math.round((stats.selected / stats.total) * 100) : 0;
         });
 
+        const klasRowsHtml = klassen.map(klas => {
+            const klasStats = calculateKlasProgress(leerjaar.naam, klas, leerjaarVakken);
+            const klasPct = klasStats.total > 0 ? Math.round((klasStats.selected / klasStats.total) * 100) : 0;
+            return renderLessenKlasRow(klas, leerjaar.naam, klasPct);
+        }).join('');
+
+        // When onlyOpen filter is active and every class in this leerjaar is 100% done, skip empty section
+        if (dashboardState.onlyOpen && !klasRowsHtml.trim()) {
+            return '';
+        }
+
         return `
-            <div class="lessen-leerjaar-section ${isGodseye ? 'lessen-godseye' : ''}">
+            <div class="lessen-leerjaar-section ${isGodseye ? 'lessen-godseye' : ''}" data-leerjaar="${escapeHtml(leerjaar.naam)}">
                 <div class="lessen-leerjaar-header">
                     <span class="lessen-leerjaar-naam">🎓 ${escapeHtml(leerjaar.naam)} <span class="lessen-progress-badge" style="margin-left: 0.5rem">${leerjaarPct}%</span></span>
                     <div class="lessen-klas-summary">
-                        ${klassen.map(klas => {
+                        ${(leerjaar.klassen || []).map(klas => {
             const klasStats = calculateKlasProgress(leerjaar.naam, klas, leerjaarVakken);
             const klasPct = klasStats.total > 0 ? Math.round((klasStats.selected / klasStats.total) * 100) : 0;
-            return `<span class="lessen-klas-summary-item">${klas} <span class="lessen-klas-summary-pct">${klasPct}%</span></span>`;
+            const hasGap = klasStats.total > klasStats.selected;
+            const isFocused = selectedKlas === klas;
+            return `<button type="button" class="lessen-klas-summary-item ${hasGap ? 'has-open' : 'all-done'} ${isFocused ? 'focused' : ''}" data-klas="${escapeHtml(klas)}" onclick="filterDashboardToKlas('${escapeHtml(leerjaar.naam).replace(/'/g, "\\'")}', '${escapeHtml(klas).replace(/'/g, "\\'")}')" title="Klik om te filteren op ${escapeHtml(klas)}">${escapeHtml(klas)} <span class="lessen-klas-summary-pct">${klasPct}%</span></button>`;
         }).join('')}
                     </div>
                 </div>
                 <div class="lessen-table">
                     <div class="lessen-table-header">
                         <div class="lessen-header-klas">Klas</div>
-                        <div class="lessen-header-periode">Periode 1 <span class="lessen-progress-small">${periodePcts[0]}%</span></div>
-                        <div class="lessen-header-periode">Periode 2 <span class="lessen-progress-small">${periodePcts[1]}%</span></div>
-                        <div class="lessen-header-periode">Periode 3 <span class="lessen-progress-small">${periodePcts[2]}%</span></div>
-                        <div class="lessen-header-periode">Periode 4 <span class="lessen-progress-small">${periodePcts[3]}%</span></div>
+                        <div class="lessen-header-periode" data-periode-col="1">Periode 1 <span class="lessen-progress-small">${periodePcts[0]}%</span></div>
+                        <div class="lessen-header-periode" data-periode-col="2">Periode 2 <span class="lessen-progress-small">${periodePcts[1]}%</span></div>
+                        <div class="lessen-header-periode" data-periode-col="3">Periode 3 <span class="lessen-progress-small">${periodePcts[2]}%</span></div>
+                        <div class="lessen-header-periode" data-periode-col="4">Periode 4 <span class="lessen-progress-small">${periodePcts[3]}%</span></div>
                     </div>
-                    ${klassen.map(klas => {
-            const klasStats = calculateKlasProgress(leerjaar.naam, klas, leerjaarVakken);
-            const klasPct = klasStats.total > 0 ? Math.round((klasStats.selected / klasStats.total) * 100) : 0;
-            return renderLessenKlasRow(klas, leerjaar.naam, klasPct);
-        }).join('')}
+                    ${klasRowsHtml}
                 </div>
             </div>
         `;
     }).join('');
 
-    // Update the overall progress bar
+    if (!renderedSections.trim() && dashboardState.onlyOpen) {
+        container.innerHTML = '<p class="empty-state">🎉 Alle lessen in deze selectie zijn 100% verdeeld! Zet "Alleen openstaand" uit om alles te zien.</p>';
+    } else {
+        container.innerHTML = renderedSections;
+    }
+
+    // Update the overall progress bar & highlight
     updateOverallProgressBar();
+    if (typeof applyDocentHighlightToDOM === 'function') applyDocentHighlightToDOM();
 }
 
 // Update the overall progress bar in dashboard header
@@ -7043,7 +8970,7 @@ function updateOverallProgressBar() {
     const progressText = document.getElementById('dashboard-progress-text');
     if (!progressBar || !progressText) return;
 
-    // Calculate total progress across ALL leerjaren
+    const toewMap = getStateIndex().toewijzingByBlokjeId;
     let totalEenheden = 0;
     let selectedEenheden = 0;
 
@@ -7053,26 +8980,25 @@ function updateOverallProgressBar() {
 
         klassen.forEach(klas => {
             vakken.forEach(vak => {
-                [1, 2, 3, 4].forEach(periode => {
-                    // Basisweken
+                for (let periode = 1; periode <= 4; periode++) {
                     const eenheden = vak.periodes?.[periode] || 0;
                     for (let i = 1; i <= eenheden; i++) {
                         totalEenheden++;
-                        const blokjeId = `${vak.id}-${klas}-P${periode}-${i}`;
-                        if (state.toewijzingen.find(t => t.blokjeId === blokjeId)) selectedEenheden++;
+                        if (toewMap.has(`${vak.id}-${klas}-P${periode}-${i}`)) selectedEenheden++;
                     }
-                    // OW
                     const ow1 = (periode - 1) * 2 + 1;
                     const ow2 = (periode - 1) * 2 + 2;
-                    [ow1, ow2].forEach(owNum => {
-                        const owEenheden = vak.ontwikkelweken?.[owNum] || 0;
-                        for (let i = 1; i <= owEenheden; i++) {
-                            totalEenheden++;
-                            const blokjeId = `${vak.id}-${klas}-OW${owNum}-${i}`;
-                            if (state.toewijzingen.find(t => t.blokjeId === blokjeId)) selectedEenheden++;
-                        }
-                    });
-                });
+                    const ow1E = vak.ontwikkelweken?.[ow1] || 0;
+                    for (let i = 1; i <= ow1E; i++) {
+                        totalEenheden++;
+                        if (toewMap.has(`${vak.id}-${klas}-OW${ow1}-${i}`)) selectedEenheden++;
+                    }
+                    const ow2E = vak.ontwikkelweken?.[ow2] || 0;
+                    for (let i = 1; i <= ow2E; i++) {
+                        totalEenheden++;
+                        if (toewMap.has(`${vak.id}-${klas}-OW${ow2}-${i}`)) selectedEenheden++;
+                    }
+                }
             });
         });
     });
@@ -7109,32 +9035,31 @@ function updateOverallProgressBar() {
 
 // Calculate progress for entire leerjaar (UNFILTERED - ignores weektype/vak filters)
 function calculateUnfilteredLeerjaarProgress(leerjaarNaam, klassen, vakken) {
+    const toewMap = getStateIndex().toewijzingByBlokjeId;
     let total = 0;
     let selected = 0;
 
     klassen.forEach(klas => {
         vakken.forEach(vak => {
-            // Basisweken (P1-P4)
-            [1, 2, 3, 4].forEach(periode => {
+            for (let periode = 1; periode <= 4; periode++) {
                 const eenheden = vak.periodes?.[periode] || 0;
                 for (let i = 1; i <= eenheden; i++) {
                     total++;
-                    const blokjeId = `${vak.id}-${klas}-P${periode}-${i}`;
-                    if (state.toewijzingen.find(t => t.blokjeId === blokjeId)) selected++;
+                    if (toewMap.has(`${vak.id}-${klas}-P${periode}-${i}`)) selected++;
                 }
-
-                // OW for this periode
                 const ow1 = (periode - 1) * 2 + 1;
                 const ow2 = (periode - 1) * 2 + 2;
-                [ow1, ow2].forEach(owNum => {
-                    const owEenheden = vak.ontwikkelweken?.[owNum] || 0;
-                    for (let i = 1; i <= owEenheden; i++) {
-                        total++;
-                        const blokjeId = `${vak.id}-${klas}-OW${owNum}-${i}`;
-                        if (state.toewijzingen.find(t => t.blokjeId === blokjeId)) selected++;
-                    }
-                });
-            });
+                const ow1E = vak.ontwikkelweken?.[ow1] || 0;
+                for (let i = 1; i <= ow1E; i++) {
+                    total++;
+                    if (toewMap.has(`${vak.id}-${klas}-OW${ow1}-${i}`)) selected++;
+                }
+                const ow2E = vak.ontwikkelweken?.[ow2] || 0;
+                for (let i = 1; i <= ow2E; i++) {
+                    total++;
+                    if (toewMap.has(`${vak.id}-${klas}-OW${ow2}-${i}`)) selected++;
+                }
+            }
         });
     });
 
@@ -7143,43 +9068,42 @@ function calculateUnfilteredLeerjaarProgress(leerjaarNaam, klassen, vakken) {
 
 // Calculate progress for entire leerjaar (FILTERED)
 function calculateLeerjaarProgress(leerjaarNaam, klassen, vakken) {
+    const toewMap = getStateIndex().toewijzingByBlokjeId;
     let total = 0;
     let selected = 0;
 
-    // Get filter values from dashboard state
     const selectedWeektype = dashboardState.selectedWeektype || 'alle';
     const selectedVak = dashboardState.selectedVak || 'alle';
+    const incBasis = selectedWeektype === 'alle' || selectedWeektype === 'basis';
+    const incOw = selectedWeektype === 'alle' || selectedWeektype === 'ow';
 
     klassen.forEach(klas => {
         vakken.forEach(vak => {
-            // Skip if vak filter is applied and doesn't match
-            if (selectedVak !== 'alle' && vak.id !== selectedVak) return;
+            if (selectedVak !== 'alle' && vak.naam !== selectedVak) return;
 
-            // Basisweken (P1-P4) - only if weektype is 'alle' or 'basis'
-            [1, 2, 3, 4].forEach(periode => {
-                if (selectedWeektype === 'alle' || selectedWeektype === 'basis') {
+            for (let periode = 1; periode <= 4; periode++) {
+                if (incBasis) {
                     const eenheden = vak.periodes?.[periode] || 0;
                     for (let i = 1; i <= eenheden; i++) {
                         total++;
-                        const blokjeId = `${vak.id}-${klas}-P${periode}-${i}`;
-                        if (state.toewijzingen.find(t => t.blokjeId === blokjeId)) selected++;
+                        if (toewMap.has(`${vak.id}-${klas}-P${periode}-${i}`)) selected++;
                     }
                 }
-
-                // OW for this periode - only if weektype is 'alle' or 'ow'
-                if (selectedWeektype === 'alle' || selectedWeektype === 'ow') {
+                if (incOw) {
                     const ow1 = (periode - 1) * 2 + 1;
                     const ow2 = (periode - 1) * 2 + 2;
-                    [ow1, ow2].forEach(owNum => {
-                        const owEenheden = vak.ontwikkelweken?.[owNum] || 0;
-                        for (let i = 1; i <= owEenheden; i++) {
-                            total++;
-                            const blokjeId = `${vak.id}-${klas}-OW${owNum}-${i}`;
-                            if (state.toewijzingen.find(t => t.blokjeId === blokjeId)) selected++;
-                        }
-                    });
+                    const ow1E = vak.ontwikkelweken?.[ow1] || 0;
+                    for (let i = 1; i <= ow1E; i++) {
+                        total++;
+                        if (toewMap.has(`${vak.id}-${klas}-OW${ow1}-${i}`)) selected++;
+                    }
+                    const ow2E = vak.ontwikkelweken?.[ow2] || 0;
+                    for (let i = 1; i <= ow2E; i++) {
+                        total++;
+                        if (toewMap.has(`${vak.id}-${klas}-OW${ow2}-${i}`)) selected++;
+                    }
                 }
-            });
+            }
         });
     });
 
@@ -7188,41 +9112,40 @@ function calculateLeerjaarProgress(leerjaarNaam, klassen, vakken) {
 
 // Calculate progress for a specific periode across all klassen
 function calculatePeriodeProgress(leerjaarNaam, klassen, vakken, periode) {
+    const toewMap = getStateIndex().toewijzingByBlokjeId;
     let total = 0;
     let selected = 0;
 
     const ow1 = (periode - 1) * 2 + 1;
     const ow2 = (periode - 1) * 2 + 2;
 
-    // Get filter values from dashboard state
     const selectedWeektype = dashboardState.selectedWeektype || 'alle';
     const selectedVak = dashboardState.selectedVak || 'alle';
+    const incBasis = selectedWeektype === 'alle' || selectedWeektype === 'basis';
+    const incOw = selectedWeektype === 'alle' || selectedWeektype === 'ow';
 
     klassen.forEach(klas => {
         vakken.forEach(vak => {
-            // Skip if vak filter is applied and doesn't match
-            if (selectedVak !== 'alle' && vak.id !== selectedVak) return;
+            if (selectedVak !== 'alle' && vak.naam !== selectedVak) return;
 
-            // Basisweken (only if weektype is 'alle' or 'basis')
-            if (selectedWeektype === 'alle' || selectedWeektype === 'basis') {
+            if (incBasis) {
                 const eenheden = vak.periodes?.[periode] || 0;
                 for (let i = 1; i <= eenheden; i++) {
                     total++;
-                    const blokjeId = `${vak.id}-${klas}-P${periode}-${i}`;
-                    if (state.toewijzingen.find(t => t.blokjeId === blokjeId)) selected++;
+                    if (toewMap.has(`${vak.id}-${klas}-P${periode}-${i}`)) selected++;
                 }
             }
-
-            // OW (only if weektype is 'alle' or 'ow')
-            if (selectedWeektype === 'alle' || selectedWeektype === 'ow') {
-                [ow1, ow2].forEach(owNum => {
-                    const owEenheden = vak.ontwikkelweken?.[owNum] || 0;
-                    for (let i = 1; i <= owEenheden; i++) {
-                        total++;
-                        const blokjeId = `${vak.id}-${klas}-OW${owNum}-${i}`;
-                        if (state.toewijzingen.find(t => t.blokjeId === blokjeId)) selected++;
-                    }
-                });
+            if (incOw) {
+                const ow1E = vak.ontwikkelweken?.[ow1] || 0;
+                for (let i = 1; i <= ow1E; i++) {
+                    total++;
+                    if (toewMap.has(`${vak.id}-${klas}-OW${ow1}-${i}`)) selected++;
+                }
+                const ow2E = vak.ontwikkelweken?.[ow2] || 0;
+                for (let i = 1; i <= ow2E; i++) {
+                    total++;
+                    if (toewMap.has(`${vak.id}-${klas}-OW${ow2}-${i}`)) selected++;
+                }
             }
         });
     });
@@ -7232,45 +9155,99 @@ function calculatePeriodeProgress(leerjaarNaam, klassen, vakken, periode) {
 
 // Calculate progress for a specific klas across all periodes
 function calculateKlasProgress(leerjaarNaam, klas, vakken) {
+    const toewMap = getStateIndex().toewijzingByBlokjeId;
     let total = 0;
     let selected = 0;
 
-    // Get filter values from dashboard state
     const selectedWeektype = dashboardState.selectedWeektype || 'alle';
     const selectedVak = dashboardState.selectedVak || 'alle';
+    const incBasis = selectedWeektype === 'alle' || selectedWeektype === 'basis';
+    const incOw = selectedWeektype === 'alle' || selectedWeektype === 'ow';
 
     vakken.forEach(vak => {
-        // Skip if vak filter is applied and doesn't match
-        if (selectedVak !== 'alle' && vak.id !== selectedVak) return;
+        if (selectedVak !== 'alle' && vak.naam !== selectedVak) return;
 
-        [1, 2, 3, 4].forEach(periode => {
-            // Basisweken (only if weektype is 'alle' or 'basis')
-            if (selectedWeektype === 'alle' || selectedWeektype === 'basis') {
+        for (let periode = 1; periode <= 4; periode++) {
+            if (incBasis) {
                 const eenheden = vak.periodes?.[periode] || 0;
                 for (let i = 1; i <= eenheden; i++) {
                     total++;
-                    const blokjeId = `${vak.id}-${klas}-P${periode}-${i}`;
-                    if (state.toewijzingen.find(t => t.blokjeId === blokjeId)) selected++;
+                    if (toewMap.has(`${vak.id}-${klas}-P${periode}-${i}`)) selected++;
                 }
             }
-
-            // OW (only if weektype is 'alle' or 'ow')
-            if (selectedWeektype === 'alle' || selectedWeektype === 'ow') {
+            if (incOw) {
                 const ow1 = (periode - 1) * 2 + 1;
                 const ow2 = (periode - 1) * 2 + 2;
-                [ow1, ow2].forEach(owNum => {
-                    const owEenheden = vak.ontwikkelweken?.[owNum] || 0;
-                    for (let i = 1; i <= owEenheden; i++) {
-                        total++;
-                        const blokjeId = `${vak.id}-${klas}-OW${owNum}-${i}`;
-                        if (state.toewijzingen.find(t => t.blokjeId === blokjeId)) selected++;
-                    }
-                });
+                const ow1E = vak.ontwikkelweken?.[ow1] || 0;
+                for (let i = 1; i <= ow1E; i++) {
+                    total++;
+                    if (toewMap.has(`${vak.id}-${klas}-OW${ow1}-${i}`)) selected++;
+                }
+                const ow2E = vak.ontwikkelweken?.[ow2] || 0;
+                for (let i = 1; i <= ow2E; i++) {
+                    total++;
+                    if (toewMap.has(`${vak.id}-${klas}-OW${ow2}-${i}`)) selected++;
+                }
             }
-        });
+        }
     });
 
     return { total, selected };
+}
+
+// Shared helper to render a single interactive vak row in Dashboard -> Lessen (used by full render & surgical patch)
+function renderDashboardVakRowHtml(vak, klas, periodeKey) {
+    const isOW = periodeKey.startsWith('OW');
+    const info = getLessonAssignments(vak.id, klas, periodeKey);
+    const docentById = getStateIndex().docentById;
+
+    const blokjes = info.units.map(u => {
+        const docent = u.docentId ? docentById.get(u.docentId) : null;
+        const docentAfkorting = docent ? docent.naam.substring(0, 3).toLowerCase() : '+';
+        const docentNaam = docent ? `${docent.naam} — klik = wijzigen • Alt+klik = Urenbonnetje` : 'Openstaand — klik om te koppelen';
+        return renderEenheidBlokje(vak.kleur, !!docent, docentAfkorting, docentNaam, isOW, vak.id, klas, periodeKey, u.num, u.docentId || '');
+    });
+
+    const openClass = info.openCount > 0 ? 'has-open' : 'all-done';
+    const splitHint = vak.splitsbaar !== false ? '✂️' : '🔒';
+    const rowTitle = `${vak.naam} (${klas} ${periodeKey}) — ${info.assignedCount}/${info.total} verdeeld ${splitHint} — Klik om te koppelen`;
+
+    return `
+        <div class="lessen-vak-row clickable ${openClass}"
+             data-vak-id="${vak.id}"
+             data-klas="${escapeHtml(klas)}"
+             data-periode="${periodeKey}"
+             title="${escapeHtml(rowTitle)}"
+             onclick="handleLessonQuickClick(event, this)">
+            <span class="lessen-vak-titel" style="border-left: 3px solid ${vak.kleur}">${escapeHtml(vak.naam)}</span>
+            <div class="lessen-eenheden">${blokjes.join('')}</div>
+        </div>
+    `;
+}
+
+function calcKlasRowTypePct(klas, leerjaarVakken, rowType) {
+    const toewMap = getStateIndex().toewijzingByBlokjeId;
+    let total = 0, selected = 0;
+    for (let periode = 1; periode <= 4; periode++) {
+        const owNum = rowType === 'ow1' ? (periode - 1) * 2 + 1 : (periode - 1) * 2 + 2;
+        for (let vi = 0; vi < leerjaarVakken.length; vi++) {
+            const vak = leerjaarVakken[vi];
+            if (rowType === 'basis') {
+                const c = vak.periodes?.[periode] || 0;
+                for (let i = 1; i <= c; i++) {
+                    total++;
+                    if (toewMap.has(`${vak.id}-${klas}-P${periode}-${i}`)) selected++;
+                }
+            } else {
+                const c = vak.ontwikkelweken?.[owNum] || 0;
+                for (let i = 1; i <= c; i++) {
+                    total++;
+                    if (toewMap.has(`${vak.id}-${klas}-OW${owNum}-${i}`)) selected++;
+                }
+            }
+        }
+    }
+    return total > 0 ? Math.round((selected / total) * 100) : 0;
 }
 
 // Make renderDashboardLessen globally available for HTML onchange
@@ -7311,174 +9288,61 @@ function renderLessenKlasRow(klas, leerjaarNaam, klasPct) {
     const showBasis = selectedWeektype === 'alle' || selectedWeektype === 'basis';
     const showOW = selectedWeektype === 'alle' || selectedWeektype === 'ow';
 
-    // Helper to build cell content for a specific type and period
+    const onlyOpen = !!dashboardState.onlyOpen;
+
+    // Helper to build interactive cell content for a specific type and period
     function buildPeriodeCell(type, periode) {
         const ow1 = (periode - 1) * 2 + 1;
         const ow2 = (periode - 1) * 2 + 2;
+        const periodeKey = type === 'basis' ? `P${periode}` : (type === 'ow1' ? `OW${ow1}` : `OW${ow2}`);
+        const isOW = type !== 'basis';
 
-        let rows = '';
+        const rows = leerjaarVakken.map(vak => {
+            const count = isOW
+                ? (vak.ontwikkelweken?.[type === 'ow1' ? ow1 : ow2] || 0)
+                : (vak.periodes?.[periode] || 0);
+            if (count === 0) return '';
 
-        if (type === 'basis') {
-            rows = leerjaarVakken.map(vak => {
-                const periodeEenheden = vak.periodes?.[periode] || 0;
-                if (periodeEenheden === 0) return '';
+            if (onlyOpen) {
+                const info = getLessonAssignments(vak.id, klas, periodeKey);
+                if (info.openCount === 0) return '';
+            }
 
-                const basisBlokjes = [];
-                for (let i = 1; i <= periodeEenheden; i++) {
-                    const blokjeId = `${vak.id}-${klas}-P${periode}-${i}`;
-                    const toewijzing = state.toewijzingen.find(t => t.blokjeId === blokjeId);
-                    const docent = toewijzing ? state.docenten.find(d => d.id === toewijzing.docentId) : null;
-                    const docentAfkorting = docent ? docent.naam.substring(0, 3).toLowerCase() : '';
-                    const docentNaam = docent ? docent.naam : 'Beschikbaar';
-                    const isGeselecteerd = !!toewijzing;
-                    basisBlokjes.push(renderEenheidBlokje(vak.kleur, isGeselecteerd, docentAfkorting, docentNaam, false));
-                }
+            return renderDashboardVakRowHtml(vak, klas, periodeKey);
+        }).filter(row => row !== '').join('');
 
-                return `
-                    <div class="lessen-vak-row">
-                        <span class="lessen-vak-titel" style="border-left: 3px solid ${vak.kleur}" title="${escapeHtml(vak.naam)}">${escapeHtml(vak.naam)}</span>
-                        <div class="lessen-eenheden">${basisBlokjes.join('')}</div>
-                    </div>
-                `;
-            }).filter(row => row !== '').join('');
-        } else if (type === 'ow1') {
-            const owNum = ow1;
-            rows = leerjaarVakken.map(vak => {
-                const owEenheden = vak.ontwikkelweken?.[owNum] || 0;
-                if (owEenheden === 0) return '';
-
-                const owBlokjes = [];
-                for (let i = 1; i <= owEenheden; i++) {
-                    const blokjeId = `${vak.id}-${klas}-OW${owNum}-${i}`;
-                    const toewijzing = state.toewijzingen.find(t => t.blokjeId === blokjeId);
-                    const docent = toewijzing ? state.docenten.find(d => d.id === toewijzing.docentId) : null;
-                    const docentAfkorting = docent ? docent.naam.substring(0, 3).toLowerCase() : '';
-                    const docentNaam = docent ? docent.naam : 'Beschikbaar';
-                    const isGeselecteerd = !!toewijzing;
-                    owBlokjes.push(renderEenheidBlokje(vak.kleur, isGeselecteerd, docentAfkorting, docentNaam, true));
-                }
-
-                return `
-                    <div class="lessen-vak-row">
-                        <span class="lessen-vak-titel" style="border-left: 3px solid ${vak.kleur}" title="${escapeHtml(vak.naam)}">${escapeHtml(vak.naam)}</span>
-                        <div class="lessen-eenheden">${owBlokjes.join('')}</div>
-                    </div>
-                `;
-            }).filter(row => row !== '').join('');
-        } else if (type === 'ow2') {
-            const owNum = ow2;
-            rows = leerjaarVakken.map(vak => {
-                const owEenheden = vak.ontwikkelweken?.[owNum] || 0;
-                if (owEenheden === 0) return '';
-
-                const owBlokjes = [];
-                for (let i = 1; i <= owEenheden; i++) {
-                    const blokjeId = `${vak.id}-${klas}-OW${owNum}-${i}`;
-                    const toewijzing = state.toewijzingen.find(t => t.blokjeId === blokjeId);
-                    const docent = toewijzing ? state.docenten.find(d => d.id === toewijzing.docentId) : null;
-                    const docentAfkorting = docent ? docent.naam.substring(0, 3).toLowerCase() : '';
-                    const docentNaam = docent ? docent.naam : 'Beschikbaar';
-                    const isGeselecteerd = !!toewijzing;
-                    owBlokjes.push(renderEenheidBlokje(vak.kleur, isGeselecteerd, docentAfkorting, docentNaam, true));
-                }
-
-                return `
-                    <div class="lessen-vak-row">
-                        <span class="lessen-vak-titel" style="border-left: 3px solid ${vak.kleur}" title="${escapeHtml(vak.naam)}">${escapeHtml(vak.naam)}</span>
-                        <div class="lessen-eenheden">${owBlokjes.join('')}</div>
-                    </div>
-                `;
-            }).filter(row => row !== '').join('');
-        }
-
-        return rows || '<span class="lessen-empty">-</span>';
+        return {
+            html: rows || '<span class="lessen-empty">-</span>',
+            hasRows: rows.length > 0
+        };
     }
 
     // Build separate rows for basis, OW1, OW2
-    const basisRowCells = showBasis ? [1, 2, 3, 4].map(p => `<div class="lessen-periode-cell">${buildPeriodeCell('basis', p)}</div>`).join('') : '';
+    const basisCells = showBasis ? [1, 2, 3, 4].map(p => buildPeriodeCell('basis', p)) : [];
+    const ow1Cells = showOW ? [1, 2, 3, 4].map(p => buildPeriodeCell('ow1', p)) : [];
+    const ow2Cells = showOW ? [1, 2, 3, 4].map(p => buildPeriodeCell('ow2', p)) : [];
 
-    // Build OW rows (only if showing OW)
-    let ow1RowCells = '';
-    let ow2RowCells = '';
+    const basisRowCells = basisCells.map(c => `<div class="lessen-periode-cell">${c.html}</div>`).join('');
+    const ow1RowCells = ow1Cells.map(c => `<div class="lessen-periode-cell">${c.html}</div>`).join('');
+    const ow2RowCells = ow2Cells.map(c => `<div class="lessen-periode-cell">${c.html}</div>`).join('');
 
-    if (showOW) {
-        ow1RowCells = [1, 2, 3, 4].map(p => `<div class="lessen-periode-cell">${buildPeriodeCell('ow1', p)}</div>`).join('');
-        ow2RowCells = [1, 2, 3, 4].map(p => `<div class="lessen-periode-cell">${buildPeriodeCell('ow2', p)}</div>`).join('');
+    // Check if rows have content (respecting onlyOpen filter)
+    const hasBasis = showBasis && basisCells.some(c => c.hasRows);
+    const hasOW1 = showOW && ow1Cells.some(c => c.hasRows);
+    const hasOW2 = showOW && ow2Cells.some(c => c.hasRows);
+
+    if (onlyOpen && !hasBasis && !hasOW1 && !hasOW2) {
+        return '';
     }
 
-    // Check if OW rows have any content
-    const hasOW1 = showOW && [1, 2, 3, 4].some(p => {
-        const owNum = (p - 1) * 2 + 1;
-        return leerjaarVakken.some(v => (v.ontwikkelweken?.[owNum] || 0) > 0);
-    });
-    const hasOW2 = showOW && [1, 2, 3, 4].some(p => {
-        const owNum = (p - 1) * 2 + 2;
-        return leerjaarVakken.some(v => (v.ontwikkelweken?.[owNum] || 0) > 0);
-    });
-
-    // Calculate percentage for BASIS only
-    function calcBasisPct() {
-        let total = 0, selected = 0;
-        [1, 2, 3, 4].forEach(periode => {
-            leerjaarVakken.forEach(vak => {
-                const periodeEenheden = vak.periodes?.[periode] || 0;
-                for (let i = 1; i <= periodeEenheden; i++) {
-                    total++;
-                    const blokjeId = `${vak.id}-${klas}-P${periode}-${i}`;
-                    if (state.toewijzingen.find(t => t.blokjeId === blokjeId)) selected++;
-                }
-            });
-        });
-        return total > 0 ? Math.round((selected / total) * 100) : 0;
-    }
-
-    // Calculate percentage for OW1 only
-    function calcOW1Pct() {
-        let total = 0, selected = 0;
-        [1, 2, 3, 4].forEach(periode => {
-            const owNum = (periode - 1) * 2 + 1;
-            leerjaarVakken.forEach(vak => {
-                const owEenheden = vak.ontwikkelweken?.[owNum] || 0;
-                for (let i = 1; i <= owEenheden; i++) {
-                    total++;
-                    const blokjeId = `${vak.id}-${klas}-OW${owNum}-${i}`;
-                    if (state.toewijzingen.find(t => t.blokjeId === blokjeId)) selected++;
-                }
-            });
-        });
-        return total > 0 ? Math.round((selected / total) * 100) : 0;
-    }
-
-    // Calculate percentage for OW2 only
-    function calcOW2Pct() {
-        let total = 0, selected = 0;
-        [1, 2, 3, 4].forEach(periode => {
-            const owNum = (periode - 1) * 2 + 2;
-            leerjaarVakken.forEach(vak => {
-                const owEenheden = vak.ontwikkelweken?.[owNum] || 0;
-                for (let i = 1; i <= owEenheden; i++) {
-                    total++;
-                    const blokjeId = `${vak.id}-${klas}-OW${owNum}-${i}`;
-                    if (state.toewijzingen.find(t => t.blokjeId === blokjeId)) selected++;
-                }
-            });
-        });
-        return total > 0 ? Math.round((selected / total) * 100) : 0;
-    }
-
-    const basisPct = calcBasisPct();
-    const ow1Pct = calcOW1Pct();
-    const ow2Pct = calcOW2Pct();
-
-    // Check if basis row has content
-    const hasBasis = showBasis && [1, 2, 3, 4].some(p => {
-        return leerjaarVakken.some(v => (v.periodes?.[p] || 0) > 0);
-    });
+    const basisPct = hasBasis ? calcKlasRowTypePct(klas, leerjaarVakken, 'basis') : 0;
+    const ow1Pct = hasOW1 ? calcKlasRowTypePct(klas, leerjaarVakken, 'ow1') : 0;
+    const ow2Pct = hasOW2 ? calcKlasRowTypePct(klas, leerjaarVakken, 'ow2') : 0;
 
     return `
-        <div class="lessen-klas-group">
+        <div class="lessen-klas-group" data-klas="${escapeHtml(klas)}">
             ${hasBasis ? `
-            <div class="lessen-klas-row lessen-klas-row-basis">
+            <div class="lessen-klas-row lessen-klas-row-basis" data-row-type="basis">
                 <div class="lessen-klas-naam">
                     ${klas}
                     <span class="lessen-row-type lessen-row-type-basis">BASIS</span>
@@ -7488,7 +9352,7 @@ function renderLessenKlasRow(klas, leerjaarNaam, klasPct) {
             </div>
             ` : ''}
             ${hasOW1 ? `
-            <div class="lessen-klas-row lessen-klas-row-ow">
+            <div class="lessen-klas-row lessen-klas-row-ow" data-row-type="ow1">
                 <div class="lessen-klas-naam lessen-klas-naam-sub">
                     ${klas}
                     <span class="lessen-row-type lessen-row-type-ow">OW1</span>
@@ -7498,7 +9362,7 @@ function renderLessenKlasRow(klas, leerjaarNaam, klasPct) {
             </div>
             ` : ''}
             ${hasOW2 ? `
-            <div class="lessen-klas-row lessen-klas-row-ow">
+            <div class="lessen-klas-row lessen-klas-row-ow" data-row-type="ow2">
                 <div class="lessen-klas-naam lessen-klas-naam-sub">
                     ${klas}
                     <span class="lessen-row-type lessen-row-type-ow">OW2</span>
@@ -7511,14 +9375,21 @@ function renderLessenKlasRow(klas, leerjaarNaam, klasPct) {
     `;
 }
 
-function renderEenheidBlokje(kleur, isGeselecteerd, afkorting, hoverText, isOW) {
-    // Calculate 50% intensity color for unselected
-    const bgColor = isGeselecteerd ? kleur : fadeColor(kleur, 0.5);
+function renderEenheidBlokje(kleur, isGeselecteerd, afkorting, hoverText, isOW, vakId = '', klas = '', periodeKey = '', unitNum = 0, docentId = '') {
+    const style = isGeselecteerd
+        ? `background: ${kleur}; border-color: ${kleur};`
+        : `background: rgba(245, 158, 11, 0.12); border-color: ${kleur};`;
 
     return `
         <div class="lessen-eenheid ${isGeselecteerd ? 'geselecteerd' : 'beschikbaar'}" 
-             style="background: ${bgColor}"
-             title="${escapeHtml(hoverText)}">${afkorting}</div>
+             style="${style}"
+             data-vak-id="${vakId}"
+             data-klas="${escapeHtml(klas)}"
+             data-periode="${periodeKey}"
+             data-unit-num="${unitNum}"
+             data-docent-id="${docentId}"
+             onclick="handleUnitQuickClick(event, this)"
+             title="${escapeHtml(hoverText)}">${escapeHtml(afkorting)}</div>
     `;
 }
 
@@ -7630,8 +9501,18 @@ function renderDashboardTaken() {
             constraintText = `max ${taak.maxDocenten}`;
         }
 
+        const clickAttr = !taak.isVoorIedereen
+            ? `onclick="openTaskQuickAssign('${taak.id}', this, event)"`
+            : '';
+        const clickableCls = !taak.isVoorIedereen ? 'clickable' : '';
+        const rowTitle = taak.isVoorIedereen
+            ? 'Taak geldt automatisch voor alle teamleden'
+            : 'Klik om teamleden aan deze taak te koppelen';
+
         return `
-            <div class="taken-compact-row ${taak.isGeselecteerd ? 'verdeeld' : 'onverdeeld'}">
+            <div class="taken-compact-row ${taak.isGeselecteerd ? 'verdeeld' : 'onverdeeld'} ${clickableCls}"
+                 ${clickAttr}
+                 title="${rowTitle}">
                 <div class="taken-compact-naam" title="${escapeHtml(taak.naam)}">
                     <span class="taken-kleur-dot" style="background: ${taak.kleur || '#6366f1'}"></span>
                     ${escapeHtml(taak.naam)}
@@ -7644,7 +9525,7 @@ function renderDashboardTaken() {
                     ${constraintText}
                 </div>
                 <div class="taken-compact-docenten">
-                    ${docentBlokjes || '<span class="taken-geen-docent">-</span>'}
+                    ${docentBlokjes || '<span class="taken-geen-docent">+ Koppel</span>'}
                 </div>
             </div>
         `;
@@ -7902,6 +9783,7 @@ document.addEventListener('DOMContentLoaded', () => {
     setupTakenbeheer();
     initEditVakForm();
     initEditTaakForm();
+    initQuickAssignGlobalListeners();
 
     // Initial renders
     renderLeerjarenLijst();
@@ -7930,7 +9812,6 @@ window.saveEditVak = saveEditVak;
 window.editTaak = editTaak;
 window.closeEditTaakModal = closeEditTaakModal;
 window.saveEditTaak = saveEditTaak;
-window.setUserRole = setUserRole;
 window.editDocent = editDocent;
 window.closeEditDocentModal = closeEditDocentModal;
 window.saveEditDocent = saveEditDocent;
@@ -7985,7 +9866,6 @@ window.togglePasswordVisibility = togglePasswordVisibility;
 
 // Admin functions
 window.switchActiveTeam = switchActiveTeam;
-window.toggleTeamReadOnlyMode = toggleTeamReadOnlyMode;
 window.createNewTeam = createNewTeam;
 window.deleteTeam = deleteTeam;
 window.editTeamSettings = editTeamSettings;
