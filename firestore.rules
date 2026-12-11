@@ -2,14 +2,23 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     
+    // Helper function to check whether user profile exists
+    function hasUserProfile() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
     // Helper function to get current user's team
     function getUserTeam() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.teamId;
+      return hasUserProfile()
+        ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.teamId
+        : null;
     }
     
     // Helper function to get current user's role
     function getUserRole() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.rol;
+      return hasUserProfile()
+        ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.rol
+        : null;
     }
 
     // Helper function to check if user is admin
@@ -25,12 +34,15 @@ service cloud.firestore {
     // Users collection
     // - Authenticated users can read their own profile (needed during login check)
     // - Managers and admins can read user profiles
-    // - Users can only write to their own profile (e.g. lastSeen); admins can write any
+    // - Non-admins can ONLY update their own lastSeen timestamp (cannot change rol/teamId)
+    // - Only admins can create, fully edit, or delete user profiles
     match /users/{userId} {
       allow read: if request.auth != null &&
         (request.auth.uid == userId || isManager());
-      allow write: if request.auth != null && 
-        (request.auth.uid == userId || isAdmin());
+      allow create, delete: if request.auth != null && isAdmin();
+      allow update: if request.auth != null &&
+        (isAdmin() || (request.auth.uid == userId &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeen'])));
     }
     
     // Schooljaren collection
