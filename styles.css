@@ -7851,6 +7851,10 @@ body.docent-highlight-active .lessen-eenheid.docent-highlight-match {
    NAV SCHOOLJAAR SWITCHER & NEW-YEAR MODAL
    ============================================ */
 
+.nav-tab {
+    white-space: nowrap;
+}
+
 .nav-schooljaar-switcher {
     display: inline-flex;
     align-items: center;
@@ -7991,4 +7995,136 @@ body.docent-highlight-active .lessen-eenheid.docent-highlight-match {
     font-size: 0.78rem;
     color: #a7f3d0;
     line-height: 1.4;
+}
+
+/* Admin Panel: Clearer Teams & Schooljaren Cards */
+.admin-switcher-hint {
+    font-size: 0.76rem;
+    color: var(--text-muted);
+    margin-left: 6px;
+}
+
+.admin-card-hint {
+    display: block;
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    margin-top: 2px;
+    line-height: 1.35;
+}
+
+.admin-team-card {
+    padding: 8px 10px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    margin-bottom: 6px;
+}
+
+.admin-team-card.is-active {
+    border-color: rgba(99, 102, 241, 0.55);
+    background: rgba(99, 102, 241, 0.08);
+}
+
+.admin-team-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.admin-team-title-wrap {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+}
+
+.admin-team-active-tag {
+    font-size: 0.64rem;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(99, 102, 241, 0.25);
+    color: #c7d2fe;
+}
+
+.admin-team-meta {
+    font-size: 0.7rem;
+    color: var(--text-muted);
+}
+
+.admin-team-years-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 7px;
+    padding-top: 6px;
+    border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.admin-year-chip {
+    display: inline-flex;
+    align-items: center;
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: 999px;
+    overflow: hidden;
+}
+
+.admin-year-chip.active {
+    background: rgba(99, 102, 241, 0.26);
+    border-color: var(--accent-primary);
+}
+
+.admin-year-chip-btn {
+    background: transparent;
+    border: none;
+    color: var(--text-secondary);
+    font-size: 0.72rem;
+    font-weight: 600;
+    padding: 2px 8px;
+    cursor: pointer;
+}
+
+.admin-year-chip.active .admin-year-chip-btn {
+    color: #e0e7ff;
+}
+
+.admin-year-chip-btn:hover {
+    color: var(--text-primary);
+}
+
+.admin-year-chip-del {
+    background: transparent;
+    border: none;
+    border-left: 1px solid rgba(255, 255, 255, 0.08);
+    color: var(--text-muted);
+    font-size: 0.78rem;
+    line-height: 1;
+    padding: 2px 6px;
+    cursor: pointer;
+}
+
+.admin-year-chip-del:hover {
+    background: rgba(239, 68, 68, 0.25);
+    color: #f87171;
+}
+
+.admin-add-year-btn {
+    padding: 2px 8px;
+    background: rgba(16, 185, 129, 0.14);
+    border: 1px dashed rgba(16, 185, 129, 0.5);
+    border-radius: 999px;
+    color: #34d399;
+    font-size: 0.7rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.admin-add-year-btn:hover {
+    background: rgba(16, 185, 129, 0.26);
+    border-color: #34d399;
 }

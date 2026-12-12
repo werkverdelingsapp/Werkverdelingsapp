@@ -1340,6 +1340,17 @@ function smartSave() {
 // USER MANAGEMENT
 // ============================================
 
+// Helper: build readable team label (disambiguates duplicate team names with their schooljaar)
+function formatTeamSelectLabel(team, allTeams) {
+    const baseName = team.naam || team.id;
+    const sameNameCount = allTeams.filter(t => (t.naam || t.id).toLowerCase() === baseName.toLowerCase()).length;
+    if (sameNameCount > 1) {
+        const sj = team.activeSchooljaarId || team.schooljaarId || team.schooljaar || team.id;
+        return `${baseName} ('${sj})`;
+    }
+    return baseName;
+}
+
 // Load teams for dropdown
 async function loadTeamsDropdown() {
     const select = document.getElementById('new-user-team');
@@ -1350,14 +1361,16 @@ async function loadTeamsDropdown() {
         const db = window.firebaseDb;
 
         const snapshot = await getDocs(collection(db, 'teams'));
+        const allTeams = [];
+        snapshot.forEach(d => allTeams.push({ id: d.id, ...d.data() }));
+        allTeams.sort((a, b) => (a.naam || a.id).localeCompare(b.naam || b.id, 'nl'));
 
         select.innerHTML = '<option value="">-- Selecteer team --</option>';
 
-        snapshot.forEach(doc => {
-            const team = doc.data();
+        allTeams.forEach(team => {
             const option = document.createElement('option');
-            option.value = doc.id;
-            option.textContent = team.naam || doc.id;
+            option.value = team.id;
+            option.textContent = formatTeamSelectLabel(team, allTeams);
             select.appendChild(option);
         });
 
@@ -1434,7 +1447,7 @@ async function loadSchooljaarDropdowns() {
         // Team creation dropdown
         const teamDropdown = document.getElementById('new-team-schooljaar');
         if (teamDropdown) {
-            teamDropdown.innerHTML = '<option value="">Schooljaar</option>' +
+            teamDropdown.innerHTML = '<option value="">Startjaar</option>' +
                 schooljaren.map(sj => `<option value="${sj.id}">'${escapeHtml(sj.naam || sj.id)}</option>`).join('');
         }
     } catch (error) {
@@ -1628,13 +1641,11 @@ async function loadTeamsList() {
     if (!container) return;
 
     try {
-        const { collection, getDocs, query, where } = window.firebaseFunctions;
+        const { collection, getDocs } = window.firebaseFunctions;
         const db = window.firebaseDb;
 
-        // Load teams and schooljaren
-        const [teamsSnapshot, schooljarenSnapshot, usersSnapshot] = await Promise.all([
+        const [teamsSnapshot, usersSnapshot] = await Promise.all([
             getDocs(collection(db, 'teams')),
-            getDocs(collection(db, 'schooljaren')),
             getDocs(collection(db, 'users'))
         ]);
 
@@ -1643,57 +1654,85 @@ async function loadTeamsList() {
             return;
         }
 
-        // Build schooljaren lookup
-        const schooljarenMap = {};
-        schooljarenSnapshot.forEach(doc => {
-            schooljarenMap[doc.id] = doc.data();
-        });
+        // Build teams array and discover subcollection schooljaren per team
+        const rawTeams = [];
+        teamsSnapshot.forEach(d => rawTeams.push({ id: d.id, ...d.data() }));
 
-        // Build teams array
-        const teams = [];
-        teamsSnapshot.forEach(doc => {
-            teams.push({ id: doc.id, ...doc.data() });
-        });
-
-        // Get user counts per team
-        const userCountByTeam = {};
-        usersSnapshot.forEach(doc => {
-            const teamId = doc.data().teamId;
-            if (teamId) {
-                userCountByTeam[teamId] = (userCountByTeam[teamId] || 0) + 1;
+        // Count login users per team for helpful tooltip
+        const loginUsersByTeam = {};
+        usersSnapshot.forEach(d => {
+            const u = d.data();
+            if (u.teamId) {
+                if (!loginUsersByTeam[u.teamId]) loginUsersByTeam[u.teamId] = [];
+                loginUsersByTeam[u.teamId].push(u.afkorting || u.naam || u.email || d.id);
             }
         });
 
-        // Sort by schooljaar (descending), then by team name
-        teams.sort((a, b) => {
-            const sjA = a.schooljaarId || a.schooljaar || '';
-            const sjB = b.schooljaarId || b.schooljaar || '';
-            if (sjA !== sjB) {
-                return sjB.localeCompare(sjA); // Descending (newest first)
-            }
-            return (a.naam || a.id).localeCompare(b.naam || b.id);
-        });
-
-        container.innerHTML = teams.map(team => {
-            const docentCount = Array.isArray(team.docenten) ? team.docenten.length : 0;
+        // Discover subcollection years for each team in parallel (best-effort)
+        const teams = await Promise.all(rawTeams.map(async (team) => {
             const yearsSet = new Set();
             if (Array.isArray(team.teamSchooljaren)) {
                 team.teamSchooljaren.forEach(y => { if (y) yearsSet.add(y); });
             }
             if (team.activeSchooljaarId) yearsSet.add(team.activeSchooljaarId);
             if (team.schooljaarId || team.schooljaar) yearsSet.add(team.schooljaarId || team.schooljaar);
+
+            try {
+                const jarenSnap = await getDocs(collection(db, 'teams', team.id, 'jaren'));
+                jarenSnap.forEach(jd => yearsSet.add(jd.id));
+            } catch (e) {
+                // Subcollection rule may not be published yet; root metadata already covers existing years
+            }
+
             const yearsArr = Array.from(yearsSet).sort((a, b) => b.localeCompare(a));
-            const schooljaarDisplay = yearsArr.length > 0 ? yearsArr.map(y => `'${y}`).join(', ') : '';
-            return `
-                <div class="team-row">
-                    <span class="team-name">${escapeHtml(team.naam || team.id)} <small style="color:var(--text-muted);font-weight:500">${escapeHtml(schooljaarDisplay)}</small></span>
-                    <span class="team-users" title="Aantal teamleden">${docentCount} 👥</span>
-                    <span class="team-actions">
-                        <button class="btn-icon-small" onclick="openNewTeamYearModal('${team.id}')" title="Nieuw schooljaar starten binnen dit team">📅</button>
-                        <button class="btn-icon-small" onclick="editTeamSettings('${team.id}')" title="Wijzigen">✏️</button>
-                        <button class="btn-icon-small" onclick="duplicateTeam('${team.id}')" title="Team dupliceren">📑</button>
-                        <button class="btn-icon-small btn-danger-icon" onclick="deleteTeam('${team.id}')" title="Verwijderen">🗑️</button>
+            return { ...team, _years: yearsArr };
+        }));
+
+        teams.sort((a, b) => {
+            const nameCmp = (a.naam || a.id).localeCompare(b.naam || b.id, 'nl');
+            if (nameCmp !== 0) return nameCmp;
+            return (b._years[0] || '').localeCompare(a._years[0] || '');
+        });
+
+        container.innerHTML = teams.map(team => {
+            const isCurrentTeam = team.id === state.teamId;
+            const escId = team.id.replace(/'/g, "\\'");
+            const loginList = loginUsersByTeam[team.id] || [];
+            const vakCount = Array.isArray(team.vakken) ? team.vakken.length : 0;
+            const docCount = Array.isArray(team.docenten) ? team.docenten.length : 0;
+            const infoHint = loginList.length > 0
+                ? `Inlogaccounts: ${loginList.join(', ')}`
+                : 'Geen inlogaccounts gekoppeld';
+
+            const yearChips = team._years.map(sj => {
+                const isActiveYear = isCurrentTeam && sj === state.schooljaarId;
+                const escSj = sj.replace(/'/g, "\\'");
+                const canDeleteYear = team._years.length > 1;
+                return `
+                    <span class="admin-year-chip ${isActiveYear ? 'active' : ''}">
+                        <button type="button" class="admin-year-chip-btn" onclick="openTeamAtSchooljaar('${escId}', '${escSj}')" title="Open ${escapeHtml(team.naam || team.id)} in schooljaar '${escapeHtml(sj)}">'${escapeHtml(sj)}</button>
+                        ${canDeleteYear ? `<button type="button" class="admin-year-chip-del" onclick="deleteTeamSchooljaar('${escId}', '${escSj}', event)" title="Verwijder alleen schooljaar '${escapeHtml(sj)} uit dit team">×</button>` : ''}
                     </span>
+                `;
+            }).join('');
+
+            return `
+                <div class="admin-team-card ${isCurrentTeam ? 'is-active' : ''}">
+                    <div class="admin-team-card-top">
+                        <div class="admin-team-title-wrap">
+                            <span class="team-name">${escapeHtml(team.naam || team.id)}</span>
+                            ${isCurrentTeam ? '<span class="admin-team-active-tag">actief</span>' : ''}
+                            <span class="admin-team-meta" title="${escapeHtml(infoHint)}">${docCount} 👥 • ${vakCount} vakken</span>
+                        </div>
+                        <span class="team-actions">
+                            <button type="button" class="btn-icon-small" onclick="editTeamSettings('${escId}')" title="Teamnaam wijzigen">✏️</button>
+                            <button type="button" class="btn-icon-small btn-danger-icon" onclick="deleteTeam('${escId}')" title="Hele team verwijderen">🗑️</button>
+                        </span>
+                    </div>
+                    <div class="admin-team-years-row">
+                        ${yearChips}
+                        <button type="button" class="admin-add-year-btn" onclick="openNewTeamYearModal('${escId}')" title="Start een nieuw schooljaar binnen dit team (met keuze om curriculum, teamleden en taken over te nemen)">+ Jaar</button>
+                    </div>
                 </div>
             `;
         }).join('');
@@ -1704,44 +1743,200 @@ async function loadTeamsList() {
     }
 }
 
-// Delete team (only if no users assigned)
-async function deleteTeam(teamId) {
+// Open a specific team directly at a specific schooljaar (from Admin team cards)
+async function openTeamAtSchooljaar(teamId, schooljaarId) {
+    if (!teamId) return;
+    if (state.teamId !== teamId) {
+        localStorage.setItem(`selectedSchooljaar_${teamId}`, schooljaarId);
+        await switchActiveTeam(teamId);
+        await setupTeamSwitcher();
+        await loadTeamsList();
+    } else if (state.schooljaarId !== schooljaarId) {
+        await switchActiveSchooljaar(schooljaarId);
+        await loadTeamsList();
+    }
+}
+window.openTeamAtSchooljaar = openTeamAtSchooljaar;
+
+// Delete a single schooljaar inside a team (only allowed if team has 2+ schooljaren)
+async function deleteTeamSchooljaar(teamId, schooljaarId, event) {
+    if (event) event.stopPropagation();
+    if (!isUserAdmin()) return;
+
     try {
-        const { collection, getDocs, doc, deleteDoc, query, where } = window.firebaseFunctions;
+        const { collection, doc, getDoc, getDocs, deleteDoc, setDoc } = window.firebaseFunctions;
         const db = window.firebaseDb;
 
-        // Check if team has users
+        const teamSnap = await getDoc(doc(db, 'teams', teamId));
+        if (!teamSnap.exists()) return;
+        const teamData = teamSnap.data();
+        const teamNaam = teamData.naam || teamId;
+
+        const yearsSet = new Set();
+        if (Array.isArray(teamData.teamSchooljaren)) {
+            teamData.teamSchooljaren.forEach(y => { if (y) yearsSet.add(y); });
+        }
+        if (teamData.schooljaarId || teamData.schooljaar) yearsSet.add(teamData.schooljaarId || teamData.schooljaar);
+        try {
+            const jSnap = await getDocs(collection(db, 'teams', teamId, 'jaren'));
+            jSnap.forEach(d => yearsSet.add(d.id));
+        } catch (e) { /* ignore */ }
+
+        if (yearsSet.size <= 1) {
+            alert('Dit is het enige schooljaar van dit team. Verwijder het hele team als je het niet meer nodig hebt.');
+            return;
+        }
+
+        if (!confirm(`Weet je zeker dat je schooljaar '${schooljaarId} binnen team "${teamNaam}" wilt verwijderen?\n\nAlle lessen, teamleden en toewijzingen van '${schooljaarId} worden gewist. De andere schooljaren van "${teamNaam}" blijven volledig bewaard.`)) {
+            return;
+        }
+
+        // Cancel pending saves if deleting the active year
+        if (state.teamId === teamId && state.schooljaarId === schooljaarId && window.saveTimeout) {
+            clearTimeout(window.saveTimeout);
+            window.saveTimeout = null;
+        }
+
+        // Delete subcollection doc
+        try {
+            await deleteDoc(doc(db, 'teams', teamId, 'jaren', schooljaarId));
+        } catch (e) {
+            console.warn('Subcollection year delete warning:', e);
+        }
+
+        yearsSet.delete(schooljaarId);
+        const remainingYears = Array.from(yearsSet).sort((a, b) => b.localeCompare(a));
+        const nextActive = remainingYears[0] || '';
+
+        const rootUpdate = {
+            teamSchooljaren: remainingYears
+        };
+        if (teamData.activeSchooljaarId === schooljaarId) {
+            rootUpdate.activeSchooljaarId = nextActive;
+        }
+        if (teamData.schooljaarId === schooljaarId) {
+            rootUpdate.schooljaarId = nextActive;
+        }
+        await setDoc(doc(db, 'teams', teamId), rootUpdate, { merge: true });
+
+        if (state.teamId === teamId && state.schooljaarId === schooljaarId && nextActive) {
+            await switchActiveSchooljaar(nextActive);
+        } else if (state.teamId === teamId) {
+            state.teamSchooljaren = remainingYears;
+            updateSchooljaarSwitcher();
+        }
+
+        await loadTeamsList();
+        showToast(`🗑️ Schooljaar '${schooljaarId} verwijderd uit ${teamNaam}`);
+    } catch (error) {
+        console.error('Error deleting team schooljaar:', error);
+        alert('Fout bij verwijderen van schooljaar: ' + error.message);
+    }
+}
+window.deleteTeamSchooljaar = deleteTeamSchooljaar;
+
+// Delete team (bulletproof: checks login users by name, cancels pending saves, cleans subcollection & switcher)
+async function deleteTeam(teamId) {
+    try {
+        const { collection, getDocs, doc, getDoc, deleteDoc } = window.firebaseFunctions;
+        const db = window.firebaseDb;
+
+        // Read team details first so confirmation is 100% explicit
+        const teamSnap = await getDoc(doc(db, 'teams', teamId));
+        if (!teamSnap.exists()) {
+            alert('Team bestaat niet meer.');
+            await loadTeamsList();
+            await setupTeamSwitcher();
+            return;
+        }
+        const team = teamSnap.data();
+        const teamNaam = team.naam || teamId;
+        const sjLabel = team.activeSchooljaarId || team.schooljaarId || team.schooljaar || '';
+        const vakCount = Array.isArray(team.vakken) ? team.vakken.length : 0;
+        const docCount = Array.isArray(team.docenten) ? team.docenten.length : 0;
+        const toewCount = Array.isArray(team.toewijzingen) ? team.toewijzingen.length : 0;
+
+        // Check if any login users are still linked to this team
         const usersSnapshot = await getDocs(collection(db, 'users'));
-        let usersInTeam = 0;
+        const linkedUsers = [];
         usersSnapshot.forEach(userDoc => {
-            if (userDoc.data().teamId === teamId) {
-                usersInTeam++;
+            const u = userDoc.data();
+            if (u.teamId === teamId) {
+                linkedUsers.push(u.afkorting || u.naam || u.email || userDoc.id);
             }
         });
 
-        if (usersInTeam > 0) {
-            alert(`Kan team niet verwijderen: er zijn nog ${usersInTeam} gebruiker(s) gekoppeld aan dit team.\n\nVerplaats of verwijder eerst alle gebruikers van dit team.`);
+        if (linkedUsers.length > 0) {
+            alert(
+                `Kan team "${teamNaam}"${sjLabel ? ` ('${sjLabel})` : ''} niet verwijderen:\n\n` +
+                `De volgende inloggebruiker(s) zijn nog gekoppeld aan dit team:\n• ${linkedUsers.join('\n• ')}\n\n` +
+                `Klik links onder "Inloggebruikers" op ✏️ bij deze gebruiker(s) om ze eerst aan het andere team te koppelen.`
+            );
             return;
         }
 
-        // Double confirmation for empty team
-        if (!confirm(`Weet je zeker dat je dit team wilt verwijderen?\n\nAlle teamdata (vakken, leerjaren, toewijzingen, etc.) wordt permanent verwijderd!`)) {
+        const dataSummary = `${docCount} teamleden, ${vakCount} vakken, ${toewCount} toewijzingen`;
+        if (!confirm(
+            `Weet je zeker dat je team "${teamNaam}"${sjLabel ? ` ('${sjLabel})` : ''} wilt verwijderen?\n\n` +
+            `ID: ${teamId}\nInhoud: ${dataSummary}\n\nDit kan niet ongedaan worden gemaakt.`
+        )) {
             return;
         }
 
-        if (!confirm('⚠️ LAATSTE WAARSCHUWING ⚠️\n\nDit kan niet ongedaan worden gemaakt!\n\nTyp "OK" om door te gaan.')) {
-            return;
+        // Extra safety confirmation if this team actually contains data
+        if (vakCount > 0 || toewCount > 0) {
+            if (!confirm(`⚠️ LET OP: Team "${teamNaam}"${sjLabel ? ` ('${sjLabel})` : ''} bevat nog ${dataSummary}!\n\nKlik op OK om definitief te verwijderen, of Annuleren om te stoppen.`)) {
+                return;
+            }
+        }
+
+        // If deleting the currently active team, cancel pending saves & realtime listener FIRST
+        const wasActiveTeam = (state.teamId === teamId);
+        if (wasActiveTeam) {
+            if (window.saveTimeout) {
+                clearTimeout(window.saveTimeout);
+                window.saveTimeout = null;
+            }
+            if (typeof _localSaveTimer !== 'undefined' && _localSaveTimer) {
+                clearTimeout(_localSaveTimer);
+                _localSaveTimer = null;
+            }
+            if (teamDataUnsubscribe) {
+                teamDataUnsubscribe();
+                teamDataUnsubscribe = null;
+            }
+        }
+
+        // Delete any subcollection docs in teams/{teamId}/jaren/* (best-effort)
+        try {
+            const jarenSnap = await getDocs(collection(db, 'teams', teamId, 'jaren'));
+            const deletes = [];
+            jarenSnap.forEach(jd => deletes.push(deleteDoc(doc(db, 'teams', teamId, 'jaren', jd.id))));
+            if (deletes.length > 0) await Promise.all(deletes);
+        } catch (e) {
+            console.warn('Could not clean up subcollection /jaren on deleteTeam:', e.code || e.message);
         }
 
         // Delete team document
         await deleteDoc(doc(db, 'teams', teamId));
-
+        localStorage.removeItem(`selectedSchooljaar_${teamId}`);
         console.log('Team deleted:', teamId);
-        alert('Team is verwijderd.');
 
-        // Reload lists
+        // Reload all team lists & top switcher
         await loadTeamsList();
         await loadTeamsDropdown();
+        await setupTeamSwitcher();
+
+        // If we just deleted the active team, switch cleanly to the first remaining team
+        if (wasActiveTeam) {
+            const remainingSnap = await getDocs(collection(db, 'teams'));
+            let nextTeamId = '';
+            remainingSnap.forEach(d => { if (!nextTeamId) nextTeamId = d.id; });
+            await switchActiveTeam(nextTeamId);
+            await setupTeamSwitcher();
+        }
+
+        showToast(`🗑️ Team "${teamNaam}"${sjLabel ? ` ('${sjLabel})` : ''} is verwijderd.`);
 
     } catch (error) {
         console.error('Error deleting team:', error);
@@ -1749,10 +1944,10 @@ async function deleteTeam(teamId) {
     }
 }
 
-// Edit team settings - open modal
+// Edit team settings - open modal (rename team)
 async function editTeamSettings(teamId) {
     try {
-        const { doc, getDoc, collection, getDocs } = window.firebaseFunctions;
+        const { doc, getDoc } = window.firebaseFunctions;
         const db = window.firebaseDb;
 
         const teamDoc = await getDoc(doc(db, 'teams', teamId));
@@ -1763,29 +1958,16 @@ async function editTeamSettings(teamId) {
 
         const team = teamDoc.data();
 
-        // Get available schooljaren
-        const sjSnapshot = await getDocs(collection(db, 'schooljaren'));
-        const schooljaren = [];
-        sjSnapshot.forEach(d => schooljaren.push({ id: d.id, ...d.data() }));
-        schooljaren.sort((a, b) => (b.naam || b.id).localeCompare(a.naam || a.id));
-
         // Populate modal
         document.getElementById('edit-team-id').value = teamId;
-        document.getElementById('edit-team-naam-display').textContent = team.naam || teamId;
-
-        // Populate schooljaar dropdown
-        const dropdown = document.getElementById('edit-team-schooljaar');
-        dropdown.innerHTML = '<option value="">Selecteer schooljaar</option>' +
-            schooljaren.map(sj => `<option value="${sj.id}">'${sj.naam || sj.id}</option>`).join('');
-
-        // Select current schooljaar
-        const currentSj = team.schooljaarId || team.schooljaar || '';
-        if (currentSj) {
-            dropdown.value = currentSj;
+        const naamInput = document.getElementById('edit-team-naam-input');
+        if (naamInput) {
+            naamInput.value = team.naam || teamId;
         }
 
         // Show modal
         document.getElementById('edit-team-modal').style.display = 'flex';
+        if (naamInput) setTimeout(() => naamInput.focus(), 50);
 
     } catch (error) {
         console.error('Error loading team:', error);
@@ -1803,25 +1985,26 @@ async function saveEditTeam() {
         const db = window.firebaseDb;
 
         const teamId = document.getElementById('edit-team-id').value;
-        const schooljaarId = document.getElementById('edit-team-schooljaar').value;
+        const newNaam = document.getElementById('edit-team-naam-input')?.value.trim() || '';
 
-        if (!schooljaarId) {
-            alert('Selecteer een schooljaar');
+        if (!newNaam) {
+            alert('Vul een teamnaam in.');
             return;
         }
 
         await setDoc(doc(db, 'teams', teamId), {
-            schooljaarId: schooljaarId
+            naam: newNaam
         }, { merge: true });
+
+        if (state.teamId === teamId) {
+            state.teamNaam = newNaam;
+        }
 
         closeEditTeamModal();
         await loadTeamsList();
-
-        // Reload team data if this is the current team
-        if (state.teamId === teamId) {
-            await loadTeamDataFromFirestore();
-            renderAll();
-        }
+        await loadTeamsDropdown();
+        await setupTeamSwitcher();
+        showToast(`✓ Teamnaam gewijzigd naar "${newNaam}"`);
 
     } catch (error) {
         console.error('Error saving team:', error);
@@ -2009,10 +2192,12 @@ async function createNewTeam() {
             return;
         }
 
-        // Create team with schooljaarId reference (weeks come from schooljaar)
+        // Create team with initial schooljaarId reference
         await setDoc(doc(db, 'teams', teamId), {
             naam: teamName,
             schooljaarId: schooljaarId,
+            activeSchooljaarId: schooljaarId,
+            teamSchooljaren: [schooljaarId],
             createdAt: new Date().toISOString()
         });
 
@@ -2023,11 +2208,12 @@ async function createNewTeam() {
         const dropdown = document.getElementById('new-team-schooljaar');
         if (dropdown) dropdown.selectedIndex = 0;
 
-        // Reload lists
+        // Reload lists & top team switcher
         await loadTeamsList();
         await loadTeamsDropdown();
+        await setupTeamSwitcher();
 
-        alert(`Team "${teamName}" is aangemaakt!`);
+        showToast(`✓ Team "${teamName}" aangemaakt (startjaar '${schooljaarId})`);
 
     } catch (error) {
         console.error('Error creating team:', error);
@@ -2389,15 +2575,17 @@ async function setupTeamSwitcher() {
         const db = window.firebaseDb;
 
         const snapshot = await getDocs(collection(db, 'teams'));
+        const allTeams = [];
+        snapshot.forEach(d => allTeams.push({ id: d.id, ...d.data() }));
+        allTeams.sort((a, b) => (a.naam || a.id).localeCompare(b.naam || b.id, 'nl'));
 
         select.innerHTML = '<option value="">-- Alle teams --</option>';
 
-        snapshot.forEach(doc => {
-            const team = doc.data();
+        allTeams.forEach(team => {
             const option = document.createElement('option');
-            option.value = doc.id;
-            option.textContent = team.naam || doc.id;
-            if (doc.id === state.teamId) {
+            option.value = team.id;
+            option.textContent = formatTeamSelectLabel(team, allTeams);
+            if (team.id === state.teamId) {
                 option.selected = true;
             }
             select.appendChild(option);

@@ -6,7 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Werkverdelingsapp - MBO Onderwijs</title>
     <!-- Version: Update ?v= parameter when deploying changes to force cache refresh -->
-    <link rel="stylesheet" href="styles.css?v=2.3">
+    <link rel="stylesheet" href="styles.css?v=2.4">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link
@@ -133,6 +133,8 @@
                         <select id="active-team-select" onchange="switchActiveTeam(this.value)">
                             <option value="">-- Selecteer team --</option>
                         </select>
+                        <span class="admin-switcher-hint">💡 Schooljaar wisselen of starten doe je via
+                            <strong>📅</strong> rechtsboven</span>
                     </div>
                 </div>
 
@@ -141,7 +143,9 @@
                     <div class="admin-main-section">
                         <div class="admin-section-header">
                             <h3>🔑 Inloggebruikers</h3>
-                            <small class="form-hint" style="margin-top: 2px;">Alleen admins, teamleiders en planners kunnen inloggen. Teamleden (docenten &amp; FTE) beheer je onder het tabblad Teamleden.</small>
+                            <small class="form-hint" style="margin-top: 2px;">Alleen admins, teamleiders en planners
+                                kunnen inloggen. Teamleden (docenten &amp; FTE) beheer je onder het tabblad
+                                Teamleden.</small>
                         </div>
 
                         <div class="admin-form-compact">
@@ -176,7 +180,9 @@
                         <!-- Schooljaren -->
                         <div class="admin-card-compact">
                             <div class="admin-section-header">
-                                <h4>📅 Schooljaren</h4>
+                                <h4>📅 Schooljaren (weekinstellingen)</h4>
+                                <small class="admin-card-hint">Stel hier per schooljaar de basis- en periodeweken in
+                                    (gedeeld door alle teams).</small>
                             </div>
                             <div class="schooljaar-form">
                                 <div class="form-row compact" style="max-width: 200px;">
@@ -223,51 +229,57 @@
                         <!-- Teams -->
                         <div class="admin-card-compact">
                             <div class="admin-section-header">
-                                <h4>🏢 Teams</h4>
+                                <h4>🏢 Teams &amp; hun schooljaren</h4>
+                                <small class="admin-card-hint">Eén team loopt door over meerdere jaren. Gebruik
+                                    <strong>+ Jaar</strong> (of 📅 rechtsboven) voor een nieuw schooljaar binnen een
+                                    bestaand team.</small>
                             </div>
-                            <div class="form-row compact" style="max-width: 300px;">
-                                <input type="text" id="new-team-name" placeholder="Team naam"
-                                    style="width: 120px; flex: 0 0 120px;">
-                                <select id="new-team-schooljaar" style="width: 80px; flex: 0 0 80px;">
-                                    <option value="">Jaar</option>
-                                </select>
-                                <button class="btn btn-primary btn-xs" onclick="createNewTeam()">➕ Toevoegen</button>
+                                    <div class="form-row compact" style="max-width: 320px;">
+                                        <input type="text" id="new-team-name" placeholder="Nieuw team..."
+                                            style="width: 120px; flex: 1;">
+                                        <select id="new-team-schooljaar" style="width: 96px; flex: 0 0 96px;"
+                                            title="Startjaar voor dit nieuwe team">
+                                            <option value="">Startjaar</option>
+                                        </select>
+                                        <button class="btn btn-primary btn-xs" onclick="createNewTeam()">➕ Team</button>
+                                    </div>
+                                    <div id="teams-list" class="teams-list-compact">
+                                        <p class="empty-state small">Laden...</p>
+                                    </div>
                             </div>
-                            <div id="teams-list" class="teams-list-compact">
-                                <p class="empty-state small">Laden...</p>
-                            </div>
-                        </div>
 
-                        <!-- Save States -->
-                        <div class="admin-card-compact">
-                            <div class="admin-section-header">
-                                <h4>💾 States</h4>
+                            <!-- Save States -->
+                            <div class="admin-card-compact">
+                                <div class="admin-section-header">
+                                    <h4>💾 States</h4>
+                                </div>
+                                <div class="form-row compact" style="max-width: 250px;">
+                                    <input type="text" id="save-state-name" placeholder="State naam"
+                                        style="width: 120px; flex: 0 0 120px;">
+                                    <button class="btn btn-primary btn-xs" onclick="smartSaveState()">💾
+                                        Opslaan</button>
+                                </div>
+                                <div id="saved-states-list" class="saved-states-list-compact">
+                                    <p class="empty-state small">Geen states</p>
+                                </div>
                             </div>
-                            <div class="form-row compact" style="max-width: 250px;">
-                                <input type="text" id="save-state-name" placeholder="State naam"
-                                    style="width: 120px; flex: 0 0 120px;">
-                                <button class="btn btn-primary btn-xs" onclick="smartSaveState()">💾 Opslaan</button>
-                            </div>
-                            <div id="saved-states-list" class="saved-states-list-compact">
-                                <p class="empty-state small">Geen states</p>
-                            </div>
-                        </div>
 
-                        <!-- Import/Export -->
-                        <div class="admin-card-compact">
-                            <div class="admin-section-header">
-                                <h4>📤 Data</h4>
-                            </div>
-                            <div class="admin-data-buttons">
-                                <button class="btn btn-secondary btn-xs" onclick="exportToFile()">📥 Export</button>
-                                <input type="file" id="import-file-input" accept=".json" style="display:none"
-                                    onchange="importFromFile(event)">
-                                <button class="btn btn-secondary btn-xs"
-                                    onclick="document.getElementById('import-file-input').click()">📤 Import</button>
+                            <!-- Import/Export -->
+                            <div class="admin-card-compact">
+                                <div class="admin-section-header">
+                                    <h4>📤 Data</h4>
+                                </div>
+                                <div class="admin-data-buttons">
+                                    <button class="btn btn-secondary btn-xs" onclick="exportToFile()">📥 Export</button>
+                                    <input type="file" id="import-file-input" accept=".json" style="display:none"
+                                        onchange="importFromFile(event)">
+                                    <button class="btn btn-secondary btn-xs"
+                                        onclick="document.getElementById('import-file-input').click()">📤
+                                        Import</button>
+                                </div>
                             </div>
                         </div>
                     </div>
-                </div>
             </section>
 
             <!-- Curriculum View -->
@@ -651,7 +663,8 @@
                         <form id="form-docent">
                             <div class="form-group">
                                 <label for="docent-naam">Naam (afkorting) *</label>
-                                <input type="text" id="docent-naam" placeholder="bijv. fwals" required autocomplete="off">
+                                <input type="text" id="docent-naam" placeholder="bijv. fwals" required
+                                    autocomplete="off">
                             </div>
                             <div class="form-group">
                                 <label for="docent-type">Docenttype (optioneel)</label>
@@ -860,7 +873,8 @@
                         <select id="filter-vak" class="dashboard-filter-dropdown" onchange="renderDashboardLessen()">
                             <option value="alle">Alle vakken</option>
                         </select>
-                        <button type="button" id="filter-only-open-btn" class="btn-only-open" onclick="toggleDashboardOnlyOpen()" title="Toon alleen lessen waar nog eenheden openstaan">
+                        <button type="button" id="filter-only-open-btn" class="btn-only-open"
+                            onclick="toggleDashboardOnlyOpen()" title="Toon alleen lessen waar nog eenheden openstaan">
                             ⚠️ Alleen openstaand
                         </button>
                     </div>
@@ -1302,171 +1316,174 @@
         <div class="modal-backdrop" onclick="closeEditTeamModal()"></div>
         <div class="modal-content">
             <div class="modal-header">
-                <h3>✏️ Team bewerken</h3>
+                <h3>✏️ Teamnaam wijzigen</h3>
                 <button type="button" class="modal-close" onclick="closeEditTeamModal()">×</button>
             </div>
             <div class="modal-body">
                 <input type="hidden" id="edit-team-id">
-                <div class="modal-form-row">
-                    <label>Teamnaam</label>
-                    <span id="edit-team-naam-display" class="form-value-display"></span>
+                    <div class="form-group">
+                        <label for="edit-team-naam-input">Teamnaam *</label>
+                        <input type="text" id="edit-team-naam-input" placeholder="bijv. CMD" required>
+                        <small class="form-hint">Schooljaren van dit team beheer je via de jaar-knopjes in de teamlijst
+                            of via 📅 rechtsboven.</small>
+                    </div>
                 </div>
-                <div class="modal-form-row">
-                    <label for="edit-team-schooljaar">Schooljaar</label>
-                    <select id="edit-team-schooljaar">
-                        <option value="">Selecteer schooljaar</option>
-                    </select>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-ghost" onclick="closeEditTeamModal()">Annuleren</button>
+                    <button type="button" class="btn btn-primary" onclick="saveEditTeam()">💾 Opslaan</button>
                 </div>
-            </div>
-            <div class="modal-footer">
-                <button type="button" class="btn btn-ghost" onclick="closeEditTeamModal()">Annuleren</button>
-                <button type="button" class="btn btn-primary" onclick="saveEditTeam()">💾 Opslaan</button>
             </div>
         </div>
-    </div>
 
-    <!-- Duplicate Team Modal -->
-    <div id="duplicate-team-modal" class="modal" style="display: none;">
-        <div class="modal-backdrop" onclick="closeDuplicateTeamModal()"></div>
-        <div class="modal-content">
-            <div class="modal-header">
-                <h3>📑 Team dupliceren</h3>
-                <button type="button" class="modal-close" onclick="closeDuplicateTeamModal()">×</button>
-            </div>
-            <div class="modal-body">
-                <input type="hidden" id="duplicate-team-source-id">
-                <div class="modal-form-row">
-                    <label>Bron team</label>
-                    <span id="duplicate-team-source-name" class="form-value-display"></span>
+        <!-- Duplicate Team Modal -->
+        <div id="duplicate-team-modal" class="modal" style="display: none;">
+            <div class="modal-backdrop" onclick="closeDuplicateTeamModal()"></div>
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h3>📑 Team dupliceren</h3>
+                    <button type="button" class="modal-close" onclick="closeDuplicateTeamModal()">×</button>
                 </div>
-                <div class="modal-form-row">
-                    <label for="duplicate-team-name">Nieuwe teamnaam</label>
-                    <input type="text" id="duplicate-team-name" placeholder="Nieuwe teamnaam">
+                <div class="modal-body">
+                    <input type="hidden" id="duplicate-team-source-id">
+                    <div class="modal-form-row">
+                        <label>Bron team</label>
+                        <span id="duplicate-team-source-name" class="form-value-display"></span>
+                    </div>
+                    <div class="modal-form-row">
+                        <label for="duplicate-team-name">Nieuwe teamnaam</label>
+                        <input type="text" id="duplicate-team-name" placeholder="Nieuwe teamnaam">
+                    </div>
+                    <div class="modal-form-row">
+                        <label for="duplicate-team-schooljaar">Schooljaar</label>
+                        <select id="duplicate-team-schooljaar">
+                            <option value="">-- Selecteer schooljaar --</option>
+                        </select>
+                    </div>
+                    <div class="modal-form-row">
+                        <label class="checkbox-label">
+                            <input type="checkbox" id="duplicate-team-include-toewijzingen">
+                            <span>Inclusief toewijzingen (lessen & taken selecties)</span>
+                        </label>
+                        <small class="form-hint">Wanneer uitgevinkt krijgt het nieuwe team een schone start, alleen de
+                            structuur (leerjaren, klassen, vakken, taken) wordt overgenomen.</small>
+                    </div>
                 </div>
-                <div class="modal-form-row">
-                    <label for="duplicate-team-schooljaar">Schooljaar</label>
-                    <select id="duplicate-team-schooljaar">
-                        <option value="">-- Selecteer schooljaar --</option>
-                    </select>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-ghost" onclick="closeDuplicateTeamModal()">Annuleren</button>
+                    <button type="button" class="btn btn-primary" onclick="executeDuplicateTeam()">📑
+                        Dupliceren</button>
                 </div>
-                <div class="modal-form-row">
-                    <label class="checkbox-label">
-                        <input type="checkbox" id="duplicate-team-include-toewijzingen">
-                        <span>Inclusief toewijzingen (lessen & taken selecties)</span>
-                    </label>
-                    <small class="form-hint">Wanneer uitgevinkt krijgt het nieuwe team een schone start, alleen de
-                        structuur (leerjaren, klassen, vakken, taken) wordt overgenomen.</small>
-                </div>
-            </div>
-            <div class="modal-footer">
-                <button type="button" class="btn btn-ghost" onclick="closeDuplicateTeamModal()">Annuleren</button>
-                <button type="button" class="btn btn-primary" onclick="executeDuplicateTeam()">📑 Dupliceren</button>
-            </div>
-        </div>
-    </div>
-
-    <!-- Start New Schooljaar Within Team Modal -->
-    <div id="new-team-year-modal" class="modal" style="display: none;">
-        <div class="modal-backdrop" onclick="closeNewTeamYearModal()"></div>
-        <div class="modal-content modal-medium">
-            <div class="modal-header">
-                <h3>📅 Nieuw schooljaar binnen team</h3>
-                <button class="modal-close" onclick="closeNewTeamYearModal()">×</button>
-            </div>
-            <div class="modal-body">
-                <input type="hidden" id="nty-team-id">
-                <div class="nty-team-banner">
-                    <span class="nty-team-label">Team:</span>
-                    <strong id="nty-team-name" class="nty-team-value"></strong>
-                </div>
-                <div class="form-group">
-                    <label for="nty-target-schooljaar">Nieuw doelschooljaar *</label>
-                    <select id="nty-target-schooljaar">
-                        <option value="">-- Selecteer schooljaar --</option>
-                    </select>
-                    <small id="nty-target-hint" class="form-hint">Kies een schooljaar uit de schooljaren-lijst (Admin → Schooljaren).</small>
-                </div>
-                <div class="form-group">
-                    <label for="nty-source-schooljaar">Gegevens overnemen uit bestaand jaar</label>
-                    <select id="nty-source-schooljaar" onchange="onNewTeamYearSourceChange()">
-                        <option value="">-- Leeg beginnen --</option>
-                    </select>
-                </div>
-                <div id="nty-copy-options" class="nty-copy-options">
-                    <label class="nty-copy-section-label">Wat wil je overnemen?</label>
-                    <label class="nty-checkbox-card">
-                        <input type="checkbox" id="nty-copy-curriculum" checked>
-                        <div class="nty-checkbox-text">
-                            <strong>📚 Curriculum</strong>
-                            <span id="nty-count-curriculum" class="nty-count-badge"></span>
-                            <small>Leerjaren, klassen en lessen/vakken</small>
-                        </div>
-                    </label>
-                    <label class="nty-checkbox-card">
-                        <input type="checkbox" id="nty-copy-docenten" checked>
-                        <div class="nty-checkbox-text">
-                            <strong>👥 Teamleden</strong>
-                            <span id="nty-count-docenten" class="nty-count-badge"></span>
-                            <small>Afkortingen, docenttypes, bruto FTE en inhouding</small>
-                        </div>
-                    </label>
-                    <label class="nty-checkbox-card">
-                        <input type="checkbox" id="nty-copy-taken" checked>
-                        <div class="nty-checkbox-text">
-                            <strong>📝 Taken</strong>
-                            <span id="nty-count-taken" class="nty-count-badge"></span>
-                            <small>Alle taakdefinities (gespreide uren worden aangepast aan nieuwe periodeweken)</small>
-                        </div>
-                    </label>
-                </div>
-                <div class="nty-clean-slate-note">
-                    ✨ <strong>Schone lei:</strong> gekoppelde lessen en taken aan teamleden worden <strong>niet</strong> overgenomen. Alle toewijzingen beginnen op 0%.
-                </div>
-            </div>
-            <div class="modal-footer">
-                <button type="button" class="btn btn-ghost" onclick="closeNewTeamYearModal()">Annuleren</button>
-                <button type="button" class="btn btn-primary" id="nty-submit-btn" onclick="executeStartNewTeamSchooljaar()">🚀 Schooljaar starten</button>
             </div>
         </div>
-    </div>
 
-    <!-- Quick-Assign Popover (shared across Lessen, Dashboard Lessen, Taken) -->
-    <div id="quick-assign-popover" class="qa-popover" style="display: none;" role="dialog" aria-label="Snel teamlid koppelen"></div>
-
-    <!-- Floating Live Urenbonnetje Widget (shown on Lessen & Dashboard Lessen) -->
-    <div id="urenbonnetje-widget" class="urenbonnetje-widget" style="display: none;" aria-label="Live urenbonnetje"></div>
-
-    <!-- Subtle Toast Notification -->
-    <div id="app-toast" class="app-toast" aria-live="polite"></div>
-
-    <!-- Login Modal -->
-    <div id="login-modal" class="modal" style="display: none;">
-        <div class="modal-backdrop"></div>
-        <div class="modal-content login-modal-content">
-            <div class="login-header">
-                <img src="assets/logo-transparant.png" alt="Werkverdelingsapp Logo" class="login-logo-img">
-                <h2>werkverdelingsapp</h2>
-                <p>Toegang voor admin, teamleiders &amp; planners</p>
+        <!-- Start New Schooljaar Within Team Modal -->
+        <div id="new-team-year-modal" class="modal" style="display: none;">
+            <div class="modal-backdrop" onclick="closeNewTeamYearModal()"></div>
+            <div class="modal-content modal-medium">
+                <div class="modal-header">
+                    <h3>📅 Nieuw schooljaar binnen team</h3>
+                    <button class="modal-close" onclick="closeNewTeamYearModal()">×</button>
+                </div>
+                <div class="modal-body">
+                    <input type="hidden" id="nty-team-id">
+                    <div class="nty-team-banner">
+                        <span class="nty-team-label">Team:</span>
+                        <strong id="nty-team-name" class="nty-team-value"></strong>
+                    </div>
+                    <div class="form-group">
+                        <label for="nty-target-schooljaar">Nieuw doelschooljaar *</label>
+                        <select id="nty-target-schooljaar">
+                            <option value="">-- Selecteer schooljaar --</option>
+                        </select>
+                        <small id="nty-target-hint" class="form-hint">Kies een schooljaar uit de schooljaren-lijst
+                            (Admin → Schooljaren).</small>
+                    </div>
+                    <div class="form-group">
+                        <label for="nty-source-schooljaar">Gegevens overnemen uit bestaand jaar</label>
+                        <select id="nty-source-schooljaar" onchange="onNewTeamYearSourceChange()">
+                            <option value="">-- Leeg beginnen --</option>
+                        </select>
+                    </div>
+                    <div id="nty-copy-options" class="nty-copy-options">
+                        <label class="nty-copy-section-label">Wat wil je overnemen?</label>
+                        <label class="nty-checkbox-card">
+                            <input type="checkbox" id="nty-copy-curriculum" checked>
+                            <div class="nty-checkbox-text">
+                                <strong>📚 Curriculum</strong>
+                                <span id="nty-count-curriculum" class="nty-count-badge"></span>
+                                <small>Leerjaren, klassen en lessen/vakken</small>
+                            </div>
+                        </label>
+                        <label class="nty-checkbox-card">
+                            <input type="checkbox" id="nty-copy-docenten" checked>
+                            <div class="nty-checkbox-text">
+                                <strong>👥 Teamleden</strong>
+                                <span id="nty-count-docenten" class="nty-count-badge"></span>
+                                <small>Afkortingen, docenttypes, bruto FTE en inhouding</small>
+                            </div>
+                        </label>
+                        <label class="nty-checkbox-card">
+                            <input type="checkbox" id="nty-copy-taken" checked>
+                            <div class="nty-checkbox-text">
+                                <strong>📝 Taken</strong>
+                                <span id="nty-count-taken" class="nty-count-badge"></span>
+                                <small>Alle taakdefinities (gespreide uren worden aangepast aan nieuwe
+                                    periodeweken)</small>
+                            </div>
+                        </label>
+                    </div>
+                    <div class="nty-clean-slate-note">
+                        ✨ <strong>Schone lei:</strong> gekoppelde lessen en taken aan teamleden worden
+                        <strong>niet</strong> overgenomen. Alle toewijzingen beginnen op 0%.
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-ghost" onclick="closeNewTeamYearModal()">Annuleren</button>
+                    <button type="button" class="btn btn-primary" id="nty-submit-btn"
+                        onclick="executeStartNewTeamSchooljaar()">🚀 Schooljaar starten</button>
+                </div>
             </div>
-            <form id="login-form" class="login-form" onsubmit="handleLogin(event)">
-                <div class="form-group">
-                    <input type="text" id="login-afkorting" placeholder="afkorting (bijv. fwals)" required
-                        autocomplete="username">
-                </div>
-                <div class="form-group">
-                    <input type="password" id="login-password" placeholder="••••••••" required
-                        autocomplete="current-password">
-                </div>
-                <div id="login-error" class="login-error" style="display: none;"></div>
-                <button type="submit" class="btn btn-primary btn-login" id="login-submit-btn">
-                    <span class="login-btn-text">Inloggen</span>
-                    <span class="login-btn-loading" style="display: none;">⏳ Bezig...</span>
-                </button>
-            </form>
         </div>
-    </div>
 
-    <script src="app.js?v=2.3"></script>
+        <!-- Quick-Assign Popover (shared across Lessen, Dashboard Lessen, Taken) -->
+        <div id="quick-assign-popover" class="qa-popover" style="display: none;" role="dialog"
+            aria-label="Snel teamlid koppelen"></div>
+
+        <!-- Floating Live Urenbonnetje Widget (shown on Lessen & Dashboard Lessen) -->
+        <div id="urenbonnetje-widget" class="urenbonnetje-widget" style="display: none;" aria-label="Live urenbonnetje">
+        </div>
+
+        <!-- Subtle Toast Notification -->
+        <div id="app-toast" class="app-toast" aria-live="polite"></div>
+
+        <!-- Login Modal -->
+        <div id="login-modal" class="modal" style="display: none;">
+            <div class="modal-backdrop"></div>
+            <div class="modal-content login-modal-content">
+                <div class="login-header">
+                    <img src="assets/logo-transparant.png" alt="Werkverdelingsapp Logo" class="login-logo-img">
+                    <h2>werkverdelingsapp</h2>
+                    <p>Toegang voor admin, teamleiders &amp; planners</p>
+                </div>
+                <form id="login-form" class="login-form" onsubmit="handleLogin(event)">
+                    <div class="form-group">
+                        <input type="text" id="login-afkorting" placeholder="afkorting (bijv. fwals)" required
+                            autocomplete="username">
+                    </div>
+                    <div class="form-group">
+                        <input type="password" id="login-password" placeholder="••••••••" required
+                            autocomplete="current-password">
+                    </div>
+                    <div id="login-error" class="login-error" style="display: none;"></div>
+                    <button type="submit" class="btn btn-primary btn-login" id="login-submit-btn">
+                        <span class="login-btn-text">Inloggen</span>
+                        <span class="login-btn-loading" style="display: none;">⏳ Bezig...</span>
+                    </button>
+                </form>
+            </div>
+        </div>
+
+        <script src="app.js?v=2.4"></script>
 </body>
 
 </html>
