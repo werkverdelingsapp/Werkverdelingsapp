@@ -6,7 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Werkverdelingsapp - MBO Onderwijs</title>
     <!-- Version: Update ?v= parameter when deploying changes to force cache refresh -->
-    <link rel="stylesheet" href="styles.css?v=2.2">
+    <link rel="stylesheet" href="styles.css?v=2.3">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link
@@ -1365,6 +1365,71 @@
         </div>
     </div>
 
+    <!-- Start New Schooljaar Within Team Modal -->
+    <div id="new-team-year-modal" class="modal" style="display: none;">
+        <div class="modal-backdrop" onclick="closeNewTeamYearModal()"></div>
+        <div class="modal-content modal-medium">
+            <div class="modal-header">
+                <h3>📅 Nieuw schooljaar binnen team</h3>
+                <button class="modal-close" onclick="closeNewTeamYearModal()">×</button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="nty-team-id">
+                <div class="nty-team-banner">
+                    <span class="nty-team-label">Team:</span>
+                    <strong id="nty-team-name" class="nty-team-value"></strong>
+                </div>
+                <div class="form-group">
+                    <label for="nty-target-schooljaar">Nieuw doelschooljaar *</label>
+                    <select id="nty-target-schooljaar">
+                        <option value="">-- Selecteer schooljaar --</option>
+                    </select>
+                    <small id="nty-target-hint" class="form-hint">Kies een schooljaar uit de schooljaren-lijst (Admin → Schooljaren).</small>
+                </div>
+                <div class="form-group">
+                    <label for="nty-source-schooljaar">Gegevens overnemen uit bestaand jaar</label>
+                    <select id="nty-source-schooljaar" onchange="onNewTeamYearSourceChange()">
+                        <option value="">-- Leeg beginnen --</option>
+                    </select>
+                </div>
+                <div id="nty-copy-options" class="nty-copy-options">
+                    <label class="nty-copy-section-label">Wat wil je overnemen?</label>
+                    <label class="nty-checkbox-card">
+                        <input type="checkbox" id="nty-copy-curriculum" checked>
+                        <div class="nty-checkbox-text">
+                            <strong>📚 Curriculum</strong>
+                            <span id="nty-count-curriculum" class="nty-count-badge"></span>
+                            <small>Leerjaren, klassen en lessen/vakken</small>
+                        </div>
+                    </label>
+                    <label class="nty-checkbox-card">
+                        <input type="checkbox" id="nty-copy-docenten" checked>
+                        <div class="nty-checkbox-text">
+                            <strong>👥 Teamleden</strong>
+                            <span id="nty-count-docenten" class="nty-count-badge"></span>
+                            <small>Afkortingen, docenttypes, bruto FTE en inhouding</small>
+                        </div>
+                    </label>
+                    <label class="nty-checkbox-card">
+                        <input type="checkbox" id="nty-copy-taken" checked>
+                        <div class="nty-checkbox-text">
+                            <strong>📝 Taken</strong>
+                            <span id="nty-count-taken" class="nty-count-badge"></span>
+                            <small>Alle taakdefinities (gespreide uren worden aangepast aan nieuwe periodeweken)</small>
+                        </div>
+                    </label>
+                </div>
+                <div class="nty-clean-slate-note">
+                    ✨ <strong>Schone lei:</strong> gekoppelde lessen en taken aan teamleden worden <strong>niet</strong> overgenomen. Alle toewijzingen beginnen op 0%.
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-ghost" onclick="closeNewTeamYearModal()">Annuleren</button>
+                <button type="button" class="btn btn-primary" id="nty-submit-btn" onclick="executeStartNewTeamSchooljaar()">🚀 Schooljaar starten</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Quick-Assign Popover (shared across Lessen, Dashboard Lessen, Taken) -->
     <div id="quick-assign-popover" class="qa-popover" style="display: none;" role="dialog" aria-label="Snel teamlid koppelen"></div>
 
@@ -1401,7 +1466,7 @@
         </div>
     </div>
 
-    <script src="app.js?v=2.2"></script>
+    <script src="app.js?v=2.3"></script>
 </body>
 
 </html>

@@ -375,6 +375,48 @@ async function handleForgotPassword(event) {
     }
 }
 
+// Build compact Schooljaar switcher HTML for the top navigation bar
+function buildSchooljaarSwitcherHtml() {
+    if (!state.teamId || state.teamId === 'all-teams') return '';
+
+    const years = (state.teamSchooljaren && state.teamSchooljaren.length > 0)
+        ? state.teamSchooljaren
+        : (state.schooljaarId ? [state.schooljaarId] : []);
+
+    const optionsHtml = years.length > 0
+        ? years.map(sj => `<option value="${escapeHtml(sj)}" ${sj === state.schooljaarId ? 'selected' : ''}>'${escapeHtml(sj)}</option>`).join('')
+        : '<option value="" selected>Geen jaar</option>';
+
+    return `
+        <div class="nav-schooljaar-switcher" id="nav-schooljaar-switcher" title="Actief schooljaar binnen dit team (klik om te wisselen of een nieuw schooljaar te starten)">
+            <span class="nav-sj-icon">📅</span>
+            <select id="active-schooljaar-select" class="nav-schooljaar-select" onchange="handleSchooljaarSelectChange(this.value)">
+                ${optionsHtml}
+                <option disabled>──────────</option>
+                <option value="__NEW__">➕ Nieuw schooljaar...</option>
+            </select>
+        </div>
+    `;
+}
+
+function updateSchooljaarSwitcher() {
+    const existing = document.getElementById('nav-schooljaar-switcher');
+    const indicator = document.querySelector('.user-indicator');
+    if (!indicator) return;
+    const html = buildSchooljaarSwitcherHtml();
+    if (!html) {
+        if (existing) existing.remove();
+        return;
+    }
+    if (existing) {
+        const temp = document.createElement('div');
+        temp.innerHTML = html.trim();
+        if (temp.firstElementChild) existing.replaceWith(temp.firstElementChild);
+    } else {
+        indicator.insertAdjacentHTML('afterbegin', html);
+    }
+}
+
 // Update user indicator in navigation
 function updateUserIndicator() {
     // Remove existing indicator if present
@@ -404,6 +446,7 @@ function updateUserIndicator() {
         (actualRole === 'teamleider' || actualRole === 'onderwijsplanner') ? 'role-leader' : 'role-member';
 
     indicator.innerHTML = `
+        ${buildSchooljaarSwitcherHtml()}
         <span class="user-badge ${roleClass}">
             <span class="user-name">${escapeHtml(displayName)}</span>
             ${roleIcon ? `<span class="user-role-icon">${roleIcon}</span>` : ''}
@@ -414,78 +457,554 @@ function updateUserIndicator() {
     navTabs.appendChild(indicator);
 }
 
+// Handle dropdown selection in the top Schooljaar switcher
+function handleSchooljaarSelectChange(val) {
+    if (val === '__NEW__') {
+        const sel = document.getElementById('active-schooljaar-select');
+        if (sel && state.schooljaarId) sel.value = state.schooljaarId;
+        openNewTeamYearModal(state.teamId);
+        return;
+    }
+    if (val && val !== state.schooljaarId) {
+        switchActiveSchooljaar(val);
+    }
+}
+window.handleSchooljaarSelectChange = handleSchooljaarSelectChange;
+
+// Switch active schooljaar within the current team
+async function switchActiveSchooljaar(newSchooljaarId) {
+    if (!newSchooljaarId || !state.teamId || state.teamId === 'default-team') return;
+
+    // Flush any pending unsaved changes to the OLD schooljaar before switching
+    if (window.saveTimeout) {
+        clearTimeout(window.saveTimeout);
+        window.saveTimeout = null;
+        try {
+            await saveTeamDataToFirestore();
+        } catch (e) {
+            console.error('Flush before schooljaar switch failed:', e);
+        }
+    }
+
+    // Reset transient UI state
+    assignmentUndoStack = [];
+    klassenState.geselecteerdLeerjaar = null;
+    klassenState.geselecteerdeKlas = null;
+    klassenState.geselecteerdVak = 'alle';
+    state.geselecteerdeDocent = null;
+    if (typeof urenbonnetjeState !== 'undefined') {
+        urenbonnetjeState.docentId = null;
+        urenbonnetjeState.activePeriodeKey = null;
+    }
+    clearBrushMode();
+    closeQuickAssignPopover();
+
+    // Load the target schooljaar from Firestore
+    const loaded = await loadTeamDataFromFirestore(newSchooljaarId);
+    if (!loaded) {
+        showToast('Kon schooljaar niet laden');
+        return;
+    }
+
+    // Persist activeSchooljaarId on root team doc so team remembers the active year
+    try {
+        const { doc, setDoc } = window.firebaseFunctions;
+        const db = window.firebaseDb;
+        await setDoc(doc(db, 'teams', state.teamId), {
+            activeSchooljaarId: newSchooljaarId
+        }, { merge: true });
+    } catch (e) {
+        console.warn('Could not update activeSchooljaarId on root team:', e);
+    }
+
+    // Re-subscribe realtime listener to the newly active schooljaar doc
+    subscribeToTeamData();
+
+    // Refresh entire UI
+    updateUserIndicator();
+    renderAll();
+    showToast(`📅 Gewisseld naar schooljaar '${newSchooljaarId}`);
+}
+window.switchActiveSchooljaar = switchActiveSchooljaar;
+
+// ---- START NEW SCHOOLJAAR WITHIN TEAM MODAL ----
+
+let _ntyModalCache = {
+    teamId: null,
+    rootData: null,
+    existingYearsMap: new Map(), // sjId -> raw year data
+    allSchooljaren: []
+};
+
+async function openNewTeamYearModal(teamId = null) {
+    const targetTeamId = teamId || state.teamId;
+    if (!targetTeamId || targetTeamId === 'default-team' || targetTeamId === 'all-teams') {
+        alert('Selecteer eerst een specifiek team.');
+        return;
+    }
+
+    try {
+        const { collection, doc, getDoc, getDocs } = window.firebaseFunctions;
+        const db = window.firebaseDb;
+
+        const [teamSnap, sjCatalog] = await Promise.all([
+            getDoc(doc(db, 'teams', targetTeamId)),
+            fetchGlobalSchooljarenCatalog()
+        ]);
+
+        if (!teamSnap.exists()) {
+            alert('Team niet gevonden in Firestore.');
+            return;
+        }
+
+        const rootData = teamSnap.data();
+        const legacySj = rootData.schooljaarId || rootData.schooljaar || '';
+        const existingYearsMap = new Map();
+
+        // Load existing year docs from subcollection
+        try {
+            const jarenSnap = await getDocs(collection(db, 'teams', targetTeamId, 'jaren'));
+            jarenSnap.forEach(d => existingYearsMap.set(d.id, d.data()));
+        } catch (e) {
+            console.warn('Could not list existing years in subcollection:', e.code || e.message);
+        }
+
+        // Ensure legacy root year is available as a copy source if not already in /jaren/
+        if (legacySj && !existingYearsMap.has(legacySj)) {
+            existingYearsMap.set(legacySj, rootData);
+        }
+
+        // If this is the currently open team, use live in-memory state for the active year so unsaved edits are reflected
+        if (targetTeamId === state.teamId && state.schooljaarId) {
+            existingYearsMap.set(state.schooljaarId, {
+                leerjaren: state.leerjaren,
+                vakken: state.vakken,
+                docenten: state.docenten,
+                taken: state.taken,
+                toewijzingen: state.toewijzingen,
+                docentTaken: state.docentTaken,
+                basisweken: state.basisweken,
+                wekenPerPeriode: state.wekenPerPeriode
+            });
+        }
+
+        _ntyModalCache = {
+            teamId: targetTeamId,
+            rootData,
+            existingYearsMap,
+            allSchooljaren: sjCatalog
+        };
+
+        document.getElementById('nty-team-id').value = targetTeamId;
+        document.getElementById('nty-team-name').textContent = rootData.naam || targetTeamId;
+
+        // Populate target schooljaar dropdown (only global schooljaren NOT yet in this team)
+        const targetSelect = document.getElementById('nty-target-schooljaar');
+        const targetHint = document.getElementById('nty-target-hint');
+        const submitBtn = document.getElementById('nty-submit-btn');
+        const availableNewYears = sjCatalog.filter(sj => !existingYearsMap.has(sj.id));
+
+        if (availableNewYears.length === 0) {
+            targetSelect.innerHTML = '<option value="">Geen nieuwe schooljaren beschikbaar</option>';
+            targetSelect.disabled = true;
+            if (submitBtn) submitBtn.disabled = true;
+            if (targetHint) {
+                targetHint.innerHTML = isUserAdmin()
+                    ? 'Alle aangemaakte schooljaren bestaan al in dit team. Maak eerst een nieuw schooljaar aan onder <strong>Admin → Schooljaren</strong>.'
+                    : 'Alle beschikbare schooljaren bestaan al in dit team. Vraag de admin om een nieuw schooljaar aan te maken.';
+            }
+        } else {
+            targetSelect.disabled = false;
+            if (submitBtn) submitBtn.disabled = false;
+            targetSelect.innerHTML = (availableNewYears.length > 1 ? '<option value="">-- Kies nieuw schooljaar --</option>' : '') +
+                availableNewYears.map(sj => {
+                    const bw = sj.basisweken || {};
+                    const wp = sj.wekenPerPeriode || {};
+                    return `<option value="${escapeHtml(sj.id)}">'${escapeHtml(sj.naam || sj.id)} (basis ${bw[1] || 8}/${bw[2] || 8}/${bw[3] || 8}/${bw[4] || 8}w • periode ${wp[1] || 10}/${wp[2] || 10}/${wp[3] || 10}/${wp[4] || 10}w)</option>`;
+                }).join('');
+            if (targetHint) {
+                targetHint.textContent = 'De basis- en periodeweken worden automatisch overgenomen uit het gekozen schooljaar.';
+            }
+        }
+
+        // Populate source schooljaar dropdown (existing years in this team, newest first)
+        const sourceSelect = document.getElementById('nty-source-schooljaar');
+        const existingIds = Array.from(existingYearsMap.keys()).sort((a, b) => b.localeCompare(a));
+        const defaultSource = (targetTeamId === state.teamId && state.schooljaarId && existingYearsMap.has(state.schooljaarId))
+            ? state.schooljaarId
+            : (existingIds[0] || '');
+
+        sourceSelect.innerHTML = '<option value="">-- Leeg beginnen (niets overnemen) --</option>' +
+            existingIds.map(sjId => `<option value="${escapeHtml(sjId)}" ${sjId === defaultSource ? 'selected' : ''}>'${escapeHtml(sjId)}${sjId === state.schooljaarId && targetTeamId === state.teamId ? ' (huidig)' : ''}</option>`).join('');
+
+        // Default all 3 copy checkboxes to checked
+        document.getElementById('nty-copy-curriculum').checked = true;
+        document.getElementById('nty-copy-docenten').checked = true;
+        document.getElementById('nty-copy-taken').checked = true;
+
+        onNewTeamYearSourceChange();
+        document.getElementById('new-team-year-modal').style.display = 'flex';
+    } catch (error) {
+        console.error('Error opening new team year modal:', error);
+        alert('Fout bij openen: ' + error.message);
+    }
+}
+window.openNewTeamYearModal = openNewTeamYearModal;
+
+function onNewTeamYearSourceChange() {
+    const sourceSj = document.getElementById('nty-source-schooljaar')?.value || '';
+    const optionsBox = document.getElementById('nty-copy-options');
+    if (!optionsBox) return;
+
+    if (!sourceSj) {
+        optionsBox.style.display = 'none';
+        return;
+    }
+
+    optionsBox.style.display = 'flex';
+    const srcData = _ntyModalCache.existingYearsMap.get(sourceSj) || {};
+    const ljCount = (srcData.leerjaren || []).length;
+    const vakCount = (srcData.vakken || []).length;
+    const docCount = (srcData.docenten || []).length;
+    const taakCount = (srcData.taken || []).length;
+
+    const curBadge = document.getElementById('nty-count-curriculum');
+    const docBadge = document.getElementById('nty-count-docenten');
+    const taakBadge = document.getElementById('nty-count-taken');
+
+    if (curBadge) curBadge.textContent = `${ljCount} leerjaren • ${vakCount} lessen`;
+    if (docBadge) docBadge.textContent = `${docCount} teamleden`;
+    if (taakBadge) taakBadge.textContent = `${taakCount} taken`;
+}
+window.onNewTeamYearSourceChange = onNewTeamYearSourceChange;
+
+function closeNewTeamYearModal() {
+    const modal = document.getElementById('new-team-year-modal');
+    if (modal) modal.style.display = 'none';
+}
+window.closeNewTeamYearModal = closeNewTeamYearModal;
+
+// Helper: recalculate urenPerPeriode for evenly-spread tasks when copying into a year with different period weeks
+function cloneTakenForNewSchooljaar(sourceTaken, newWekenPerPeriode) {
+    const wp = newWekenPerPeriode || { 1: 10, 2: 10, 3: 10, 4: 10 };
+    const totalWeken = (wp[1] || 0) + (wp[2] || 0) + (wp[3] || 0) + (wp[4] || 0);
+    return JSON.parse(JSON.stringify(sourceTaken || [])).map(taak => {
+        if (taak.verdeling === 'gelijk' && totalWeken > 0) {
+            const totaal = parseFloat(taak.totaalUren) || Object.values(taak.urenPerPeriode || {}).reduce((a, b) => a + b, 0);
+            const perWeek = totaal / totalWeken;
+            taak.urenPerPeriode = {
+                1: perWeek * (wp[1] || 0),
+                2: perWeek * (wp[2] || 0),
+                3: perWeek * (wp[3] || 0),
+                4: perWeek * (wp[4] || 0)
+            };
+        }
+        return taak;
+    });
+}
+
+async function executeStartNewTeamSchooljaar() {
+    const teamId = document.getElementById('nty-team-id')?.value;
+    const targetSj = document.getElementById('nty-target-schooljaar')?.value;
+    const sourceSj = document.getElementById('nty-source-schooljaar')?.value || '';
+    const copyCurriculum = !!document.getElementById('nty-copy-curriculum')?.checked;
+    const copyDocenten = !!document.getElementById('nty-copy-docenten')?.checked;
+    const copyTaken = !!document.getElementById('nty-copy-taken')?.checked;
+
+    if (!teamId || !targetSj) {
+        alert('Selecteer eerst een nieuw doelschooljaar.');
+        return;
+    }
+
+    if (_ntyModalCache.existingYearsMap.has(targetSj)) {
+        alert(`Schooljaar '${targetSj} bestaat al binnen dit team.`);
+        return;
+    }
+
+    try {
+        const { doc, getDoc, setDoc } = window.firebaseFunctions;
+        const db = window.firebaseDb;
+
+        // Flush any pending unsaved changes in current year first
+        if (teamId === state.teamId && window.saveTimeout) {
+            clearTimeout(window.saveTimeout);
+            window.saveTimeout = null;
+            await saveTeamDataToFirestore();
+        }
+
+        // Load week settings for the NEW schooljaar
+        const targetWeeks = await loadSchooljaarWeekSettings(targetSj);
+
+        let newLeerjaren = [];
+        let newVakken = [];
+        let newDocenten = [];
+        let newTaken = [];
+
+        if (sourceSj) {
+            const srcData = _ntyModalCache.existingYearsMap.get(sourceSj) || {};
+
+            // Ensure legacy source year is safely preserved in /jaren/{sourceSj} too
+            try {
+                const srcSubRef = doc(db, 'teams', teamId, 'jaren', sourceSj);
+                const srcSubSnap = await getDoc(srcSubRef);
+                if (!srcSubSnap.exists()) {
+                    const srcWeeks = await loadSchooljaarWeekSettings(sourceSj, srcData);
+                    await setDoc(srcSubRef, {
+                        schooljaarId: sourceSj,
+                        leerjaren: srcData.leerjaren || [],
+                        vakken: srcData.vakken || [],
+                        docenten: (srcData.docenten || []).map(normalizeDocent),
+                        toewijzingen: srcData.toewijzingen || [],
+                        taken: srcData.taken || [],
+                        docentTaken: srcData.docentTaken || [],
+                        basisweken: srcWeeks.basisweken,
+                        wekenPerPeriode: srcWeeks.wekenPerPeriode,
+                        migratedFromRoot: true,
+                        lastModified: new Date().toISOString(),
+                        lastModifiedBy: currentAuthUser?.uid || ''
+                    });
+                }
+            } catch (e) {
+                if (e.code === 'permission-denied') {
+                    alert('Opslaan geweigerd door Firebase Rules.\n\nPubliceer eerst het bijgewerkte bestand firestore.rules (met de nieuwe /jaren/-regel) in Firebase Console → Firestore Database → Rules.');
+                    return;
+                }
+                throw e;
+            }
+
+            if (copyCurriculum) {
+                newLeerjaren = JSON.parse(JSON.stringify(srcData.leerjaren || []));
+                newVakken = JSON.parse(JSON.stringify(srcData.vakken || []));
+            }
+            if (copyDocenten) {
+                newDocenten = JSON.parse(JSON.stringify(srcData.docenten || [])).map(normalizeDocent);
+            }
+            if (copyTaken) {
+                newTaken = cloneTakenForNewSchooljaar(srcData.taken || [], targetWeeks.wekenPerPeriode);
+            }
+        }
+
+        // Clean slate: NEVER copy lesson or task assignments to teamleden!
+        const newYearPayload = {
+            schooljaarId: targetSj,
+            leerjaren: newLeerjaren,
+            vakken: newVakken,
+            docenten: newDocenten,
+            taken: newTaken,
+            toewijzingen: [],
+            docentTaken: [],
+            basisweken: targetWeeks.basisweken,
+            wekenPerPeriode: targetWeeks.wekenPerPeriode,
+            copiedFromSchooljaar: sourceSj || null,
+            createdAt: new Date().toISOString(),
+            lastModified: new Date().toISOString(),
+            lastModifiedBy: currentAuthUser?.uid || ''
+        };
+
+        await setDoc(doc(db, 'teams', teamId, 'jaren', targetSj), newYearPayload);
+
+        // Update teamSchooljaren metadata & activeSchooljaarId on root team doc
+        const updatedYears = Array.from(new Set([..._ntyModalCache.existingYearsMap.keys(), targetSj]))
+            .sort((a, b) => b.localeCompare(a));
+
+        await setDoc(doc(db, 'teams', teamId), {
+            activeSchooljaarId: targetSj,
+            teamSchooljaren: updatedYears
+        }, { merge: true });
+
+        closeNewTeamYearModal();
+
+        // Refresh Admin teams list if admin
+        if (isUserAdmin()) {
+            loadTeamsList();
+        }
+
+        // If this is the currently active team, switch straight into the new schooljaar!
+        if (teamId === state.teamId) {
+            await switchActiveSchooljaar(targetSj);
+            showToast(`🚀 Schooljaar '${targetSj} gestart met een schone lei!`);
+        } else {
+            showToast(`✓ Schooljaar '${targetSj} toegevoegd aan team ${_ntyModalCache.rootData?.naam || teamId}`);
+        }
+    } catch (error) {
+        console.error('Error starting new team schooljaar:', error);
+        if (error.code === 'permission-denied') {
+            alert('Opslaan geweigerd door Firebase Rules.\n\nPubliceer eerst het bijgewerkte bestand firestore.rules in Firebase Console → Firestore Database → Rules.');
+        } else {
+            alert('Fout bij aanmaken van het schooljaar: ' + error.message);
+        }
+    }
+}
+window.executeStartNewTeamSchooljaar = executeStartNewTeamSchooljaar;
+
 // ============================================
 // FIRESTORE DATABASE
 // ============================================
 
-// Load team data from Firestore
-async function loadTeamDataFromFirestore() {
+// Load global schooljaren catalog from Firestore
+async function fetchGlobalSchooljarenCatalog() {
+    try {
+        const { collection, getDocs } = window.firebaseFunctions;
+        const db = window.firebaseDb;
+        const snap = await getDocs(collection(db, 'schooljaren'));
+        const list = [];
+        snap.forEach(d => list.push({ id: d.id, ...d.data() }));
+        list.sort((a, b) => (b.naam || b.id).localeCompare(a.naam || a.id));
+        state.allSchooljaren = list;
+        return list;
+    } catch (e) {
+        console.warn('Could not fetch global schooljaren catalog:', e);
+        return state.allSchooljaren || [];
+    }
+}
+
+// Helper: load a specific schooljaar's week settings from global schooljaren collection
+async function loadSchooljaarWeekSettings(schooljaarId, fallbackData = null) {
+    const defaultBasis = fallbackData?.basisweken || { 1: 8, 2: 8, 3: 8, 4: 8 };
+    const defaultPeriode = fallbackData?.wekenPerPeriode || { 1: 10, 2: 10, 3: 10, 4: 10 };
+    if (!schooljaarId) {
+        return { basisweken: defaultBasis, wekenPerPeriode: defaultPeriode };
+    }
+    try {
+        const { doc, getDoc } = window.firebaseFunctions;
+        const db = window.firebaseDb;
+        const sjDoc = await getDoc(doc(db, 'schooljaren', schooljaarId));
+        if (sjDoc.exists()) {
+            const sjData = sjDoc.data();
+            return {
+                basisweken: sjData.basisweken || defaultBasis,
+                wekenPerPeriode: sjData.wekenPerPeriode || defaultPeriode
+            };
+        }
+    } catch (e) {
+        console.warn('Error loading schooljaar week settings:', e);
+    }
+    return { basisweken: defaultBasis, wekenPerPeriode: defaultPeriode };
+}
+
+// Helper: read raw year data for a given teamId & schooljaarId (subcollection first, legacy root fallback)
+async function fetchTeamYearDataFromFirestore(teamId, schooljaarId, cachedRootData = null) {
+    const { doc, getDoc } = window.firebaseFunctions;
+    const db = window.firebaseDb;
+
+    let rootData = cachedRootData;
+    if (!rootData) {
+        const rootSnap = await getDoc(doc(db, 'teams', teamId));
+        rootData = rootSnap.exists() ? rootSnap.data() : null;
+    }
+
+    if (schooljaarId) {
+        try {
+            const jaarSnap = await getDoc(doc(db, 'teams', teamId, 'jaren', schooljaarId));
+            if (jaarSnap.exists()) {
+                return { source: 'subcollection', data: jaarSnap.data(), rootData };
+            }
+        } catch (e) {
+            console.warn('Subcollection read unavailable, falling back to root doc:', e.code || e.message);
+        }
+    }
+
+    const legacySj = rootData ? (rootData.schooljaarId || rootData.schooljaar || '') : '';
+    if (rootData && (!schooljaarId || schooljaarId === legacySj)) {
+        return { source: 'legacy-root', data: rootData, rootData };
+    }
+
+    return { source: 'empty', data: null, rootData };
+}
+
+// Load team data from Firestore (supports multiple schooljaren per team via teams/{teamId}/jaren/{sjId})
+async function loadTeamDataFromFirestore(requestedSchooljaarId = null) {
     if (!state.teamId || state.teamId === 'default-team') {
         console.log('No team ID set, using localStorage');
         return false;
     }
 
     try {
-        const { doc, getDoc } = window.firebaseFunctions;
+        const { collection, doc, getDoc, getDocs } = window.firebaseFunctions;
         const db = window.firebaseDb;
 
         const teamDoc = await getDoc(doc(db, 'teams', state.teamId));
-
-        if (teamDoc.exists()) {
-            const data = teamDoc.data();
-
-            // Load team data into state
-            state.leerjaren = data.leerjaren || [];
-            state.vakken = data.vakken || [];
-            state.docenten = (data.docenten || []).map(normalizeDocent);
-            state.toewijzingen = data.toewijzingen || [];
-            state.taken = data.taken || [];
-            state.docentTaken = data.docentTaken || [];
-
-            // Get schooljaarId (new) or schooljaar (legacy)
-            state.schooljaarId = data.schooljaarId || data.schooljaar || '';
-
-            // Load week settings from schooljaren collection
-            if (state.schooljaarId) {
-                try {
-                    const sjDoc = await getDoc(doc(db, 'schooljaren', state.schooljaarId));
-                    if (sjDoc.exists()) {
-                        const sjData = sjDoc.data();
-                        state.basisweken = sjData.basisweken || { 1: 8, 2: 8, 3: 8, 4: 8 };
-                        state.wekenPerPeriode = sjData.wekenPerPeriode || { 1: 10, 2: 10, 3: 10, 4: 10 };
-                    } else {
-                        // Fallback to team data (legacy) or defaults
-                        state.basisweken = data.basisweken || { 1: 8, 2: 8, 3: 8, 4: 8 };
-                        state.wekenPerPeriode = data.wekenPerPeriode || { 1: 10, 2: 10, 3: 10, 4: 10 };
-                    }
-                } catch (e) {
-                    console.error('Error loading schooljaar:', e);
-                    state.basisweken = data.basisweken || { 1: 8, 2: 8, 3: 8, 4: 8 };
-                    state.wekenPerPeriode = data.wekenPerPeriode || { 1: 10, 2: 10, 3: 10, 4: 10 };
-                }
-            } else {
-                // No schooljaar linked - use team data or defaults
-                state.basisweken = data.basisweken || { 1: 8, 2: 8, 3: 8, 4: 8 };
-                state.wekenPerPeriode = data.wekenPerPeriode || { 1: 10, 2: 10, 3: 10, 4: 10 };
-            }
-
-            console.log('Team data loaded from Firestore:', state.teamId, 'schooljaar:', state.schooljaarId, 'docenten:', state.docenten.length);
-
-            return true;
-        } else {
+        if (!teamDoc.exists()) {
             console.log('No team data found, initializing empty');
             return false;
         }
+
+        const rootData = teamDoc.data();
+        state.teamNaam = rootData.naam || state.teamId;
+        const legacySj = rootData.schooljaarId || rootData.schooljaar || '';
+        state.rootLegacySchooljaarId = legacySj;
+
+        // Discover all schooljaren stored in subcollection teams/{teamId}/jaren + legacy root year
+        const jarenSet = new Set();
+        const subDocsMap = new Map();
+        try {
+            const jarenSnap = await getDocs(collection(db, 'teams', state.teamId, 'jaren'));
+            jarenSnap.forEach(d => {
+                jarenSet.add(d.id);
+                subDocsMap.set(d.id, d.data());
+            });
+        } catch (e) {
+            console.warn('Could not list teams/{teamId}/jaren (check firestore.rules):', e.code || e.message);
+            if (Array.isArray(rootData.teamSchooljaren)) {
+                rootData.teamSchooljaren.forEach(id => { if (id) jarenSet.add(id); });
+            }
+        }
+        if (legacySj) jarenSet.add(legacySj);
+
+        const sortedTeamJaren = Array.from(jarenSet).sort((a, b) => b.localeCompare(a));
+        state.teamSchooljaren = sortedTeamJaren;
+
+        // Also refresh global schooljaren catalog in background/parallel
+        await fetchGlobalSchooljarenCatalog();
+
+        // Pick active schooljaarId
+        const savedSelection = localStorage.getItem(`selectedSchooljaar_${state.teamId}`);
+        let chosenSj = requestedSchooljaarId || '';
+        if (!chosenSj && savedSelection && jarenSet.has(savedSelection)) {
+            chosenSj = savedSelection;
+        }
+        if (!chosenSj) {
+            chosenSj = (rootData.activeSchooljaarId && jarenSet.has(rootData.activeSchooljaarId))
+                ? rootData.activeSchooljaarId
+                : (sortedTeamJaren[0] || legacySj || '');
+        }
+        state.schooljaarId = chosenSj;
+        if (chosenSj) {
+            localStorage.setItem(`selectedSchooljaar_${state.teamId}`, chosenSj);
+        }
+
+        // Load chosen year's data (from subcollection if present, else legacy root for legacySj)
+        let yearData = null;
+        if (chosenSj && subDocsMap.has(chosenSj)) {
+            yearData = subDocsMap.get(chosenSj);
+        } else if (!chosenSj || chosenSj === legacySj) {
+            yearData = rootData;
+        }
+
+        state.leerjaren = yearData?.leerjaren || [];
+        state.vakken = yearData?.vakken || [];
+        state.docenten = (yearData?.docenten || []).map(normalizeDocent);
+        state.toewijzingen = yearData?.toewijzingen || [];
+        state.taken = yearData?.taken || [];
+        state.docentTaken = yearData?.docentTaken || [];
+
+        // Load week settings from global schooljaren collection
+        const weeks = await loadSchooljaarWeekSettings(state.schooljaarId, yearData || rootData);
+        state.basisweken = weeks.basisweken;
+        state.wekenPerPeriode = weeks.wekenPerPeriode;
+
+        invalidateStateIndex();
+        console.log('Team data loaded from Firestore:', state.teamId, 'schooljaar:', state.schooljaarId, 'beschikbare jaren:', state.teamSchooljaren, 'docenten:', state.docenten.length);
+        return true;
     } catch (error) {
         console.error('Error loading team data:', error);
         return false;
     }
 }
 
-// Save team data to Firestore
+// Save team data to Firestore (writes to active schooljaar document in teams/{teamId}/jaren/{schooljaarId})
 async function saveTeamDataToFirestore() {
     if (!state.teamId || state.teamId === 'default-team' || !currentAuthUser) {
-        // Fall back to localStorage if no team or not logged in
         saveToLocalStorage();
         return;
     }
@@ -498,34 +1017,59 @@ async function saveTeamDataToFirestore() {
         return;
     }
 
+    const { doc, setDoc } = window.firebaseFunctions;
+    const db = window.firebaseDb;
+
+    const yearPayload = {
+        schooljaarId: state.schooljaarId || '',
+        leerjaren: state.leerjaren,
+        vakken: state.vakken,
+        docenten: state.docenten,
+        toewijzingen: state.toewijzingen,
+        basisweken: state.basisweken,
+        wekenPerPeriode: state.wekenPerPeriode,
+        taken: state.taken,
+        docentTaken: state.docentTaken,
+        lastModified: new Date().toISOString(),
+        lastModifiedBy: currentAuthUser.uid
+    };
+
     try {
-        const { doc, setDoc } = window.firebaseFunctions;
-        const db = window.firebaseDb;
-
-        const teamData = {
-            leerjaren: state.leerjaren,
-            vakken: state.vakken,
-            docenten: state.docenten,
-            toewijzingen: state.toewijzingen,
-            basisweken: state.basisweken,
-            wekenPerPeriode: state.wekenPerPeriode,
-            taken: state.taken,
-            docentTaken: state.docentTaken,
-            lastModified: new Date().toISOString(),
-            lastModifiedBy: currentAuthUser.uid
-        };
-
-        await setDoc(doc(db, 'teams', state.teamId), teamData, { merge: true });
-        console.log('Team data saved to Firestore:', state.teamId);
-
+        if (state.schooljaarId) {
+            await setDoc(doc(db, 'teams', state.teamId, 'jaren', state.schooljaarId), yearPayload, { merge: true });
+            // Keep legacy root doc synced only when editing the original single legacy year
+            if (state.schooljaarId === state.rootLegacySchooljaarId) {
+                await setDoc(doc(db, 'teams', state.teamId), {
+                    ...yearPayload,
+                    teamSchooljaren: state.teamSchooljaren
+                }, { merge: true });
+            }
+            console.log('Team year data saved to Firestore:', state.teamId, state.schooljaarId);
+        } else {
+            await setDoc(doc(db, 'teams', state.teamId), yearPayload, { merge: true });
+            console.log('Team data saved to Firestore (root):', state.teamId);
+        }
     } catch (error) {
         console.error('Error saving team data:', error);
-        // Fall back to localStorage
+        // Graceful fallback if user has not yet published updated firestore.rules for /jaren/
+        if (error.code === 'permission-denied' && state.schooljaarId) {
+            if (state.schooljaarId === state.rootLegacySchooljaarId) {
+                try {
+                    await setDoc(doc(db, 'teams', state.teamId), yearPayload, { merge: true });
+                    console.warn('Saved to legacy root doc (publish updated firestore.rules to enable multi-year subcollection)');
+                    return;
+                } catch (e2) {
+                    console.error('Root fallback save also failed:', e2);
+                }
+            } else {
+                showToast('⚠️ Opslaan geblokkeerd: publiceer eerst het bijgewerkte firestore.rules in Firebase Console.');
+            }
+        }
         saveToLocalStorage();
     }
 }
 
-// Subscribe to realtime team data updates
+// Subscribe to realtime team/year data updates
 let teamDataUnsubscribe = null;
 
 function subscribeToTeamData() {
@@ -534,26 +1078,31 @@ function subscribeToTeamData() {
     // Unsubscribe from previous listener
     if (teamDataUnsubscribe) {
         teamDataUnsubscribe();
+        teamDataUnsubscribe = null;
     }
 
     try {
         const { doc, onSnapshot } = window.firebaseFunctions;
         const db = window.firebaseDb;
 
-        teamDataUnsubscribe = onSnapshot(doc(db, 'teams', state.teamId), (docSnapshot) => {
+        const targetDocRef = state.schooljaarId
+            ? doc(db, 'teams', state.teamId, 'jaren', state.schooljaarId)
+            : doc(db, 'teams', state.teamId);
+
+        teamDataUnsubscribe = onSnapshot(targetDocRef, (docSnapshot) => {
             if (docSnapshot.exists()) {
                 const data = docSnapshot.data();
 
                 // Only update if data was changed by someone else
                 if (data.lastModifiedBy && data.lastModifiedBy !== currentAuthUser?.uid) {
-                    console.log('Team data updated by another user');
+                    console.log('Team year data updated by another user');
 
                     state.leerjaren = data.leerjaren || [];
                     state.vakken = data.vakken || [];
                     state.docenten = (data.docenten || []).map(normalizeDocent);
                     state.toewijzingen = data.toewijzingen || [];
-                    state.basisweken = data.basisweken || { 1: 8, 2: 8, 3: 8, 4: 8 };
-                    state.wekenPerPeriode = data.wekenPerPeriode || { 1: 10, 2: 10, 3: 10, 4: 10 };
+                    state.basisweken = data.basisweken || state.basisweken || { 1: 8, 2: 8, 3: 8, 4: 8 };
+                    state.wekenPerPeriode = data.wekenPerPeriode || state.wekenPerPeriode || { 1: 10, 2: 10, 3: 10, 4: 10 };
                     state.taken = data.taken || [];
                     state.docentTaken = data.docentTaken || [];
 
@@ -562,13 +1111,12 @@ function subscribeToTeamData() {
                 }
             }
         }, (error) => {
-            // Only log errors if user is still authenticated (avoid noise on logout)
             if (currentAuthUser) {
-                console.error('Error listening to team data:', error);
+                console.warn('Error listening to team year data:', error.code || error.message);
             }
         });
 
-        console.log('Subscribed to team data updates');
+        console.log('Subscribed to team year updates:', state.teamId, state.schooljaarId || '(root)');
     } catch (error) {
         console.error('Error subscribing to team data:', error);
     }
@@ -640,6 +1188,7 @@ async function createSaveStateFirestore(naam) {
         const saveStateData = {
             naam: naam,
             teamId: state.teamId,
+            schooljaarId: state.schooljaarId || '',
             timestamp: timestamp,
             createdBy: currentAuthUser.uid,
             createdByName: currentUserProfile?.afkorting || currentUserProfile?.naam || currentAuthUser.email,
@@ -682,12 +1231,13 @@ async function loadSaveStateFirestore(saveStateId) {
             // Load data into state
             state.leerjaren = data.leerjaren || [];
             state.vakken = data.vakken || [];
-            state.docenten = data.docenten || [];
+            state.docenten = (data.docenten || []).map(normalizeDocent);
             state.toewijzingen = data.toewijzingen || [];
             state.basisweken = data.basisweken || { 1: 8, 2: 8, 3: 8, 4: 8 };
             state.wekenPerPeriode = data.wekenPerPeriode || { 1: 10, 2: 10, 3: 10, 4: 10 };
             state.taken = data.taken || [];
             state.docentTaken = data.docentTaken || [];
+            invalidateStateIndex();
 
             // Save to current team data
             await saveTeamDataToFirestore();
@@ -944,7 +1494,8 @@ async function createSchooljaar() {
         // Clear and reset form
         naamInput.value = '';
         await loadSchooljaren();
-        alert(`Schooljaar "${naam}" is aangemaakt!`);
+        await fetchGlobalSchooljarenCatalog();
+        alert(`Schooljaar "${naam}" is aangemaakt! Je kunt dit jaar nu binnen elk team starten via de schooljaar-kiezer (📅) bovenin.`);
 
     } catch (error) {
         console.error('Error creating schooljaar:', error);
@@ -1000,23 +1551,34 @@ async function saveEditSchooljaar() {
 
         const schooljaarId = document.getElementById('edit-schooljaar-id').value;
 
+        const newBasisweken = {
+            1: parseInt(document.getElementById('edit-sj-basis-1').value) || 8,
+            2: parseInt(document.getElementById('edit-sj-basis-2').value) || 8,
+            3: parseInt(document.getElementById('edit-sj-basis-3').value) || 8,
+            4: parseInt(document.getElementById('edit-sj-basis-4').value) || 8
+        };
+        const newWekenPerPeriode = {
+            1: parseInt(document.getElementById('edit-sj-periode-1').value) || 10,
+            2: parseInt(document.getElementById('edit-sj-periode-2').value) || 10,
+            3: parseInt(document.getElementById('edit-sj-periode-3').value) || 10,
+            4: parseInt(document.getElementById('edit-sj-periode-4').value) || 10
+        };
+
         await setDoc(doc(db, 'schooljaren', schooljaarId), {
-            basisweken: {
-                1: parseInt(document.getElementById('edit-sj-basis-1').value) || 8,
-                2: parseInt(document.getElementById('edit-sj-basis-2').value) || 8,
-                3: parseInt(document.getElementById('edit-sj-basis-3').value) || 8,
-                4: parseInt(document.getElementById('edit-sj-basis-4').value) || 8
-            },
-            wekenPerPeriode: {
-                1: parseInt(document.getElementById('edit-sj-periode-1').value) || 10,
-                2: parseInt(document.getElementById('edit-sj-periode-2').value) || 10,
-                3: parseInt(document.getElementById('edit-sj-periode-3').value) || 10,
-                4: parseInt(document.getElementById('edit-sj-periode-4').value) || 10
-            }
+            basisweken: newBasisweken,
+            wekenPerPeriode: newWekenPerPeriode
         }, { merge: true });
 
         closeEditSchooljaarModal();
         await loadSchooljaren();
+
+        // If this is the currently open schooljaar, immediately reflect new weeks
+        if (state.schooljaarId === schooljaarId) {
+            state.basisweken = newBasisweken;
+            state.wekenPerPeriode = newWekenPerPeriode;
+            invalidateStateIndex();
+            renderAll();
+        }
 
     } catch (error) {
         console.error('Error saving schooljaar:', error);
@@ -1030,11 +1592,13 @@ async function deleteSchooljaar(schooljaarId) {
         const { collection, getDocs, doc, deleteDoc, query, where } = window.firebaseFunctions;
         const db = window.firebaseDb;
 
-        // Check if any teams use this schooljaar
+        // Check if any teams use this schooljaar (either root or subcollection)
         const teamsSnapshot = await getDocs(collection(db, 'teams'));
         let linkedTeams = 0;
         teamsSnapshot.forEach(teamDoc => {
-            if (teamDoc.data().schooljaarId === schooljaarId) {
+            const td = teamDoc.data();
+            const inList = Array.isArray(td.teamSchooljaren) && td.teamSchooljaren.includes(schooljaarId);
+            if (td.schooljaarId === schooljaarId || td.activeSchooljaarId === schooljaarId || inList) {
                 linkedTeams++;
             }
         });
@@ -1112,15 +1676,22 @@ async function loadTeamsList() {
 
         container.innerHTML = teams.map(team => {
             const docentCount = Array.isArray(team.docenten) ? team.docenten.length : 0;
-            const schooljaarId = team.schooljaarId || team.schooljaar || '';
-            const schooljaarDisplay = schooljaarId ? `'${schooljaarId}` : '';
+            const yearsSet = new Set();
+            if (Array.isArray(team.teamSchooljaren)) {
+                team.teamSchooljaren.forEach(y => { if (y) yearsSet.add(y); });
+            }
+            if (team.activeSchooljaarId) yearsSet.add(team.activeSchooljaarId);
+            if (team.schooljaarId || team.schooljaar) yearsSet.add(team.schooljaarId || team.schooljaar);
+            const yearsArr = Array.from(yearsSet).sort((a, b) => b.localeCompare(a));
+            const schooljaarDisplay = yearsArr.length > 0 ? yearsArr.map(y => `'${y}`).join(', ') : '';
             return `
                 <div class="team-row">
-                    <span class="team-name">${escapeHtml(team.naam || team.id)} ${schooljaarDisplay}</span>
+                    <span class="team-name">${escapeHtml(team.naam || team.id)} <small style="color:var(--text-muted);font-weight:500">${escapeHtml(schooljaarDisplay)}</small></span>
                     <span class="team-users" title="Aantal teamleden">${docentCount} 👥</span>
                     <span class="team-actions">
+                        <button class="btn-icon-small" onclick="openNewTeamYearModal('${team.id}')" title="Nieuw schooljaar starten binnen dit team">📅</button>
                         <button class="btn-icon-small" onclick="editTeamSettings('${team.id}')" title="Wijzigen">✏️</button>
-                        <button class="btn-icon-small" onclick="duplicateTeam('${team.id}')" title="Dupliceren">📑</button>
+                        <button class="btn-icon-small" onclick="duplicateTeam('${team.id}')" title="Team dupliceren">📑</button>
                         <button class="btn-icon-small btn-danger-icon" onclick="deleteTeam('${team.id}')" title="Verwijderen">🗑️</button>
                     </span>
                 </div>
@@ -1846,6 +2417,13 @@ async function switchActiveTeam(teamId) {
 
     console.log('Switching to team:', teamId || 'all teams');
 
+    // Flush any pending unsaved changes before switching teams
+    if (window.saveTimeout) {
+        clearTimeout(window.saveTimeout);
+        window.saveTimeout = null;
+        try { await saveTeamDataToFirestore(); } catch (e) { console.error(e); }
+    }
+
     // Store in localStorage for persistence across refresh
     if (teamId) {
         localStorage.setItem('adminSelectedTeam', teamId);
@@ -1856,7 +2434,6 @@ async function switchActiveTeam(teamId) {
     state.teamId = teamId || 'all-teams';
 
     // CRITICAL: Clear state FIRST before loading new team data
-    // This prevents old data from being saved to the new team via syncUsersToDocentenState
     state.leerjaren = [];
     state.vakken = [];
     state.docenten = [];
@@ -1864,8 +2441,11 @@ async function switchActiveTeam(teamId) {
     state.taken = [];
     state.docentTaken = [];
     state.schooljaarId = '';
+    state.rootLegacySchooljaarId = '';
+    state.teamSchooljaren = [];
     state.basisweken = { 1: 8, 2: 8, 3: 8, 4: 8 };
     state.wekenPerPeriode = { 1: 10, 2: 10, 3: 10, 4: 10 };
+    assignmentUndoStack = [];
 
     if (teamId) {
         // Load specific team data (this will populate state with the correct team's data)
@@ -1949,10 +2529,15 @@ const state = {
     currentUser: {
         id: null,
         naam: '',
-        rol: null, // 'teamleider' of 'teamlid'
+        rol: null, // 'admin', 'teamleider', 'onderwijsplanner'
         teamId: 'default-team'
     },
-    teamId: 'default-team' // All data belongs to this team
+    teamId: 'default-team', // All data belongs to this team
+    teamNaam: '',
+    schooljaarId: '',
+    rootLegacySchooljaarId: '',
+    teamSchooljaren: [], // Schooljaren active within the current team (sorted newest first)
+    allSchooljaren: []   // Global catalog of schooljaren from Firestore
 };
 
 // Generate unique IDs
@@ -2116,8 +2701,9 @@ function renderAll() {
     updateLeerjaarSelector();
     renderSavedStatesFirestore();
 
-    // Update week info displays (read-only from team settings)
+    // Update week info displays & top schooljaar switcher
     updateWeekInfoDisplays();
+    if (typeof updateSchooljaarSwitcher === 'function') updateSchooljaarSwitcher();
 
     // Re-render active views
     if (typeof updateAllBrushBars === 'function') updateAllBrushBars();

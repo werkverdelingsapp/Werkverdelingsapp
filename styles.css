@@ -7373,7 +7373,7 @@ body.brush-dragging * {
     position: fixed;
     right: 16px;
     bottom: 16px;
-    z-index: 1800;
+    z-index: 900;
     contain: layout style;
     font-family: var(--font-sans);
 }
@@ -7845,4 +7845,150 @@ body.docent-highlight-active .lessen-eenheid.docent-highlight-match {
 #klassen-curriculum-grid,
 #dashboard-lessen-grid {
     padding-bottom: 84px;
+}
+
+/* ============================================
+   NAV SCHOOLJAAR SWITCHER & NEW-YEAR MODAL
+   ============================================ */
+
+.nav-schooljaar-switcher {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    background: rgba(99, 102, 241, 0.14);
+    border: 1px solid rgba(99, 102, 241, 0.42);
+    border-radius: 999px;
+    margin-right: 4px;
+    transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.nav-schooljaar-switcher:hover {
+    border-color: var(--accent-primary);
+    background: rgba(99, 102, 241, 0.22);
+}
+
+.nav-sj-icon {
+    font-size: 0.78rem;
+    line-height: 1;
+}
+
+.nav-schooljaar-select {
+    background: transparent;
+    border: none;
+    color: #e0e7ff;
+    font-size: 0.78rem;
+    font-weight: 700;
+    cursor: pointer;
+    padding: 1px 2px;
+    width: 66px;
+    max-width: 72px;
+    outline: none;
+}
+
+.nav-schooljaar-select option {
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    font-weight: 500;
+}
+
+.nty-team-banner {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 11px;
+    margin-bottom: 12px;
+    background: rgba(99, 102, 241, 0.12);
+    border: 1px solid rgba(99, 102, 241, 0.3);
+    border-radius: var(--radius-sm);
+    font-size: 0.84rem;
+}
+
+.nty-team-label {
+    color: var(--text-muted);
+    font-weight: 500;
+}
+
+.nty-team-value {
+    color: #c7d2fe;
+    font-weight: 700;
+}
+
+.nty-copy-options {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    margin: 10px 0;
+}
+
+.nty-copy-section-label {
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+.nty-checkbox-card {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 9px 11px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+    cursor: pointer;
+    transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.nty-checkbox-card:hover {
+    border-color: rgba(99, 102, 241, 0.55);
+    background: var(--bg-card-hover);
+}
+
+.nty-checkbox-card input[type="checkbox"] {
+    margin-top: 3px;
+    width: 16px;
+    height: 16px;
+    accent-color: var(--accent-primary);
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
+.nty-checkbox-text {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 8px;
+    flex: 1;
+}
+
+.nty-checkbox-text strong {
+    font-size: 0.85rem;
+    color: var(--text-primary);
+}
+
+.nty-checkbox-text small {
+    width: 100%;
+    font-size: 0.74rem;
+    color: var(--text-muted);
+    line-height: 1.3;
+}
+
+.nty-count-badge {
+    font-size: 0.7rem;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(99, 102, 241, 0.18);
+    color: #c7d2fe;
+}
+
+.nty-clean-slate-note {
+    margin-top: 10px;
+    padding: 9px 12px;
+    background: rgba(16, 185, 129, 0.12);
+    border: 1px solid rgba(16, 185, 129, 0.35);
+    border-radius: var(--radius-md);
+    font-size: 0.78rem;
+    color: #a7f3d0;
+    line-height: 1.4;
 }
