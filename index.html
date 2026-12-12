@@ -6,7 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Werkverdelingsapp - MBO Onderwijs</title>
     <!-- Version: Update ?v= parameter when deploying changes to force cache refresh -->
-    <link rel="stylesheet" href="styles.css?v=2.4">
+    <link rel="stylesheet" href="styles.css?v=2.5">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link
@@ -35,14 +35,20 @@
         const app = initializeApp(firebaseConfig);
         const auth = getAuth(app);
         const db = getFirestore(app);
-        // Secondary app for creating login accounts without signing out the current admin
-        const secondaryApp = initializeApp(firebaseConfig, 'userCreator');
-        const secondaryAuth = getAuth(secondaryApp);
+
+        // Lazy secondary auth: only created when an admin actually creates a new login account
+        let _secondaryAuth = null;
+        window.getFirebaseSecondaryAuth = () => {
+            if (!_secondaryAuth) {
+                const secondaryApp = initializeApp(firebaseConfig, 'userCreator');
+                _secondaryAuth = getAuth(secondaryApp);
+            }
+            return _secondaryAuth;
+        };
 
         // Expose Firebase to global scope for use in app.js
         window.firebaseApp = app;
         window.firebaseAuth = auth;
-        window.firebaseSecondaryAuth = secondaryAuth;
         window.firebaseDb = db;
 
         // Expose Firebase functions globally
@@ -1483,7 +1489,7 @@
             </div>
         </div>
 
-        <script src="app.js?v=2.4"></script>
+        <script src="app.js?v=2.5"></script>
 </body>
 
 </html>

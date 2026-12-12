@@ -67,10 +67,18 @@ async function initFirebaseAuth() {
     const { onAuthStateChanged, signOut } = window.firebaseFunctions;
     const auth = window.firebaseAuth;
 
+    let _activeLoadedUid = null;
+
     onAuthStateChanged(auth, async (user) => {
         authInitialized = true;
 
         if (user) {
+            // Guard against redundant re-initialization for the same already-loaded user
+            if (_activeLoadedUid === user.uid && currentAuthUser?.uid === user.uid) {
+                return;
+            }
+            _activeLoadedUid = user.uid;
+
             // User is signed in
             currentAuthUser = user;
             console.log('User signed in:', user.email);
@@ -82,6 +90,7 @@ async function initFirebaseAuth() {
             if (!isAuthorizedRole(state.currentUser.rol)) {
                 console.warn('Access denied for role:', state.currentUser.rol);
                 pendingLoginError = 'Individuele teamleden kunnen niet meer inloggen. Alleen admins, teamleiders en planners hebben toegang.';
+                _activeLoadedUid = null;
                 currentAuthUser = null;
                 currentUserProfile = null;
                 await signOut(auth);
@@ -131,8 +140,17 @@ async function initFirebaseAuth() {
             renderAll();
         } else {
             // User is signed out
+            _activeLoadedUid = null;
             currentAuthUser = null;
             currentUserProfile = null;
+            if (window.saveTimeout) {
+                clearTimeout(window.saveTimeout);
+                window.saveTimeout = null;
+            }
+            if (teamDataUnsubscribe) {
+                teamDataUnsubscribe();
+                teamDataUnsubscribe = null;
+            }
             console.log('User signed out');
 
             // Show login modal
@@ -802,6 +820,7 @@ async function executeStartNewTeamSchooljaar() {
         };
 
         await setDoc(doc(db, 'teams', teamId, 'jaren', targetSj), newYearPayload);
+        _jarenSubcollectionAvailable = true;
 
         // Update teamSchooljaren metadata & activeSchooljaarId on root team doc
         const updatedYears = Array.from(new Set([..._ntyModalCache.existingYearsMap.keys(), targetSj]))
@@ -912,9 +931,19 @@ async function fetchTeamYearDataFromFirestore(teamId, schooljaarId, cachedRootDa
     return { source: 'empty', data: null, rootData };
 }
 
+// Track whether Firestore /teams/{teamId}/jaren subcollection is permitted by active rules
+let _jarenSubcollectionAvailable = true;
+let _firestoreSaveInFlight = false;
+let _lastPermissionToastAt = 0;
+
+// Helper: check if state.teamId is a real Firestore team document
+function isPersistableFirestoreTeam(teamId) {
+    return !!(teamId && teamId !== 'default-team' && teamId !== 'all-teams');
+}
+
 // Load team data from Firestore (supports multiple schooljaren per team via teams/{teamId}/jaren/{sjId})
 async function loadTeamDataFromFirestore(requestedSchooljaarId = null) {
-    if (!state.teamId || state.teamId === 'default-team') {
+    if (!isPersistableFirestoreTeam(state.teamId)) {
         console.log('No team ID set, using localStorage');
         return false;
     }
@@ -939,11 +968,15 @@ async function loadTeamDataFromFirestore(requestedSchooljaarId = null) {
         const subDocsMap = new Map();
         try {
             const jarenSnap = await getDocs(collection(db, 'teams', state.teamId, 'jaren'));
+            _jarenSubcollectionAvailable = true;
             jarenSnap.forEach(d => {
                 jarenSet.add(d.id);
                 subDocsMap.set(d.id, d.data());
             });
         } catch (e) {
+            if (e.code === 'permission-denied') {
+                _jarenSubcollectionAvailable = false;
+            }
             console.warn('Could not list teams/{teamId}/jaren (check firestore.rules):', e.code || e.message);
             if (Array.isArray(rootData.teamSchooljaren)) {
                 rootData.teamSchooljaren.forEach(id => { if (id) jarenSet.add(id); });
@@ -1004,8 +1037,14 @@ async function loadTeamDataFromFirestore(requestedSchooljaarId = null) {
 
 // Save team data to Firestore (writes to active schooljaar document in teams/{teamId}/jaren/{schooljaarId})
 async function saveTeamDataToFirestore() {
-    if (!state.teamId || state.teamId === 'default-team' || !currentAuthUser) {
-        saveToLocalStorage();
+    // CRITICAL: Never call saveToLocalStorage() from inside saveTeamDataToFirestore()
+    // because saveToLocalStorage() schedules another saveTeamDataToFirestore() timer (infinite loop!).
+    if (!isPersistableFirestoreTeam(state.teamId) || !currentAuthUser) {
+        flushLocalStorageSave();
+        return;
+    }
+
+    if (_firestoreSaveInFlight) {
         return;
     }
 
@@ -1034,8 +1073,10 @@ async function saveTeamDataToFirestore() {
         lastModifiedBy: currentAuthUser.uid
     };
 
+    _firestoreSaveInFlight = true;
     try {
-        if (state.schooljaarId) {
+        // If subcollection is not yet permitted by Firestore rules and we are on the legacy root year, write directly to root doc
+        if (state.schooljaarId && _jarenSubcollectionAvailable) {
             await setDoc(doc(db, 'teams', state.teamId, 'jaren', state.schooljaarId), yearPayload, { merge: true });
             // Keep legacy root doc synced only when editing the original single legacy year
             if (state.schooljaarId === state.rootLegacySchooljaarId) {
@@ -1045,14 +1086,22 @@ async function saveTeamDataToFirestore() {
                 }, { merge: true });
             }
             console.log('Team year data saved to Firestore:', state.teamId, state.schooljaarId);
-        } else {
+        } else if (!state.schooljaarId || state.schooljaarId === state.rootLegacySchooljaarId) {
             await setDoc(doc(db, 'teams', state.teamId), yearPayload, { merge: true });
             console.log('Team data saved to Firestore (root):', state.teamId);
+        } else {
+            // New non-legacy year cannot be saved until /jaren rule is published
+            const now = Date.now();
+            if (now - _lastPermissionToastAt > 5000) {
+                _lastPermissionToastAt = now;
+                showToast('⚠️ Publiceer eerst het bijgewerkte firestore.rules in Firebase Console.');
+            }
+            flushLocalStorageSave();
         }
     } catch (error) {
         console.error('Error saving team data:', error);
-        // Graceful fallback if user has not yet published updated firestore.rules for /jaren/
         if (error.code === 'permission-denied' && state.schooljaarId) {
+            _jarenSubcollectionAvailable = false;
             if (state.schooljaarId === state.rootLegacySchooljaarId) {
                 try {
                     await setDoc(doc(db, 'teams', state.teamId), yearPayload, { merge: true });
@@ -1062,10 +1111,17 @@ async function saveTeamDataToFirestore() {
                     console.error('Root fallback save also failed:', e2);
                 }
             } else {
-                showToast('⚠️ Opslaan geblokkeerd: publiceer eerst het bijgewerkte firestore.rules in Firebase Console.');
+                const now = Date.now();
+                if (now - _lastPermissionToastAt > 5000) {
+                    _lastPermissionToastAt = now;
+                    showToast('⚠️ Opslaan geblokkeerd: publiceer eerst firestore.rules in Firebase Console.');
+                }
             }
         }
-        saveToLocalStorage();
+        // Only write locally — NEVER reschedule Firestore save from catch!
+        flushLocalStorageSave();
+    } finally {
+        _firestoreSaveInFlight = false;
     }
 }
 
@@ -1073,7 +1129,7 @@ async function saveTeamDataToFirestore() {
 let teamDataUnsubscribe = null;
 
 function subscribeToTeamData() {
-    if (!state.teamId || state.teamId === 'default-team') return;
+    if (!isPersistableFirestoreTeam(state.teamId)) return;
 
     // Unsubscribe from previous listener
     if (teamDataUnsubscribe) {
@@ -1085,7 +1141,9 @@ function subscribeToTeamData() {
         const { doc, onSnapshot } = window.firebaseFunctions;
         const db = window.firebaseDb;
 
-        const targetDocRef = state.schooljaarId
+        // Only subscribe to /jaren/{sjId} if rules allow subcollection access; else listen on root team doc
+        const useSubdoc = !!(state.schooljaarId && _jarenSubcollectionAvailable);
+        const targetDocRef = useSubdoc
             ? doc(db, 'teams', state.teamId, 'jaren', state.schooljaarId)
             : doc(db, 'teams', state.teamId);
 
@@ -1111,12 +1169,19 @@ function subscribeToTeamData() {
                 }
             }
         }, (error) => {
+            if (error.code === 'permission-denied') {
+                _jarenSubcollectionAvailable = false;
+                if (teamDataUnsubscribe) {
+                    teamDataUnsubscribe();
+                    teamDataUnsubscribe = null;
+                }
+            }
             if (currentAuthUser) {
                 console.warn('Error listening to team year data:', error.code || error.message);
             }
         });
 
-        console.log('Subscribed to team year updates:', state.teamId, state.schooljaarId || '(root)');
+        console.log('Subscribed to team year updates:', state.teamId, useSubdoc ? state.schooljaarId : '(root)');
     } catch (error) {
         console.error('Error subscribing to team data:', error);
     }
@@ -1677,11 +1742,13 @@ async function loadTeamsList() {
             if (team.activeSchooljaarId) yearsSet.add(team.activeSchooljaarId);
             if (team.schooljaarId || team.schooljaar) yearsSet.add(team.schooljaarId || team.schooljaar);
 
-            try {
-                const jarenSnap = await getDocs(collection(db, 'teams', team.id, 'jaren'));
-                jarenSnap.forEach(jd => yearsSet.add(jd.id));
-            } catch (e) {
-                // Subcollection rule may not be published yet; root metadata already covers existing years
+            if (_jarenSubcollectionAvailable) {
+                try {
+                    const jarenSnap = await getDocs(collection(db, 'teams', team.id, 'jaren'));
+                    jarenSnap.forEach(jd => yearsSet.add(jd.id));
+                } catch (e) {
+                    if (e.code === 'permission-denied') _jarenSubcollectionAvailable = false;
+                }
             }
 
             const yearsArr = Array.from(yearsSet).sort((a, b) => b.localeCompare(a));
@@ -2367,7 +2434,7 @@ async function createNewUser() {
     try {
         const { createUserWithEmailAndPassword, signOut, doc, setDoc } = window.firebaseFunctions;
         const primaryAuth = window.firebaseAuth;
-        const creatorAuth = window.firebaseSecondaryAuth || primaryAuth;
+        const creatorAuth = (typeof window.getFirebaseSecondaryAuth === 'function' ? window.getFirebaseSecondaryAuth() : null) || primaryAuth;
         const db = window.firebaseDb;
         const currentUser = primaryAuth.currentUser;
 
@@ -2759,6 +2826,14 @@ function flushLocalStorageSave() {
 
 window.addEventListener('beforeunload', () => {
     if (_localSaveTimer) flushLocalStorageSave();
+    if (window.saveTimeout) {
+        clearTimeout(window.saveTimeout);
+        window.saveTimeout = null;
+    }
+    if (teamDataUnsubscribe) {
+        teamDataUnsubscribe();
+        teamDataUnsubscribe = null;
+    }
 });
 document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden' && _localSaveTimer) {
@@ -2766,7 +2841,7 @@ document.addEventListener('visibilitychange', () => {
     }
 });
 
-function saveToLocalStorage(immediate = false) {
+function saveToLocalStorage(immediate = false, skipFirestore = false) {
     invalidateStateIndex();
 
     if (immediate) {
@@ -2779,13 +2854,15 @@ function saveToLocalStorage(immediate = false) {
         }, 250);
     }
 
-    // Also trigger Firebase save if we have a valid team and user
-    if (state.teamId &&
-        state.teamId !== 'default-team' &&
+    // Also trigger Firebase save if we have a valid persistable team and signed-in user
+    if (!skipFirestore &&
+        isPersistableFirestoreTeam(state.teamId) &&
+        currentAuthUser &&
         window.firebaseAuth?.currentUser) {
 
         if (window.saveTimeout) clearTimeout(window.saveTimeout);
         window.saveTimeout = setTimeout(() => {
+            window.saveTimeout = null;
             saveTeamDataToFirestore().catch(err => console.error('Auto-save failed:', err));
         }, 600);
     }
@@ -6341,6 +6418,7 @@ function startBrushDrag(event) {
     brushDragState.suppressNextClick = true;
 
     document.body.classList.add('brush-dragging');
+    document.addEventListener('mousemove', continueBrushDrag);
     applyBrushDragStep(targetEl);
 }
 
@@ -6370,6 +6448,7 @@ function finishBrushDrag() {
 
     const { scope, action, brushId, preSnapshot, changedItems, lastPeriodeKey, changedLessons } = brushDragState;
     brushDragState.active = false;
+    document.removeEventListener('mousemove', continueBrushDrag);
     document.body.classList.remove('brush-dragging');
 
     // Suppress the synthetic click event fired right after mouseup, then clear immediately
@@ -7478,9 +7557,8 @@ function initQuickAssignGlobalListeners() {
         }
     });
 
-    // Click-and-drag brush painting ("vegen")
+    // Click-and-drag brush painting ("vegen") — mousemove is only attached while actively dragging
     document.addEventListener('mousedown', startBrushDrag);
-    document.addEventListener('mousemove', continueBrushDrag);
     document.addEventListener('mouseup', finishBrushDrag);
     window.addEventListener('blur', finishBrushDrag);
 
